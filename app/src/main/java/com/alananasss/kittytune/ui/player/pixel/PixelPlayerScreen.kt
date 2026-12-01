@@ -998,7 +998,7 @@ fun PixelPlayerScreen(
                         MaterialTheme.typography.headlineSmall
                     }).copy(
                         fontWeight = FontWeight.Bold,
-                        fontFamily = GoogleSansRounded,
+                        fontFamily = if (LocalPixelTheme.current) PixelFontFamily else GoogleSansRounded,
                         color = mainTextColor
                     ),
                     maxLines = 1,
@@ -1032,7 +1032,7 @@ fun PixelPlayerScreen(
                                 track.user?.username ?: stringResource(R.string.unknown_artist)
                             },
                             style = MaterialTheme.typography.titleMedium.copy(
-                                fontFamily = GoogleSansRounded,
+                                fontFamily = if (LocalPixelTheme.current) PixelFontFamily else GoogleSansRounded,
                                 color = subTextColor
                             ),
                             maxLines = 1,
@@ -1119,6 +1119,8 @@ fun PixelPlayerScreen(
                     isSleepTimerActive = viewModel.isSleepTimerActive,
                     isHapticsActive = viewModel.isHapticsEnabled,
                     isConnectActive = com.alananasss.kittytune.data.sync.ConnectManager.selectedDevice.value != null,
+                    isDownloadActive = com.alananasss.kittytune.ui.player.rememberTrackDownloadActive(viewModel.uiCurrentTrack?.id),
+                    onDownloadClick = { viewModel.uiCurrentTrack?.let { viewModel.toggleDownload(it) } },
                     onShuffleToggle = { viewModel.toggleShuffle() },
                     onRepeatToggle = { viewModel.toggleRepeatMode() },
                     onFavoriteToggle = { viewModel.toggleLike() },

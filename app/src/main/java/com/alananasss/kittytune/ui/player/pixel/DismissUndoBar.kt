@@ -118,7 +118,7 @@ fun DismissUndoBar(
                         .weight(1f, fill = false),
                     text = text,
                     style = MaterialTheme.typography.titleSmall.copy(
-                        fontFamily = GoogleSansRounded
+                        fontFamily = if (com.alananasss.kittytune.ui.theme.LocalPixelTheme.current) com.alananasss.kittytune.ui.theme.PixelFontFamily else GoogleSansRounded
                     ),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,

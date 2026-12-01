@@ -3981,4 +3981,5 @@
     <string name="fx_export_open">Megnyitás</string>
     <string name="fx_export_share">Megosztás</string>
     <string name="fx_export_saved_to_music">Mentve ide: Zene/KittyTune Effects</string>
+    <string name="slot_download">Letöltés</string>
 </resources>

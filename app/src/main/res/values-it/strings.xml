@@ -2877,4 +2877,5 @@
     <string name="provider_disabled_suffix">(off)</string>
     <string name="keywords_data_saver">risparmio dati, traffico, dati mobili, eco, risparmio, banda, rete, rete mobile</string>
     <string name="lang_italian">Italiano</string>
+    <string name="slot_download">Scarica</string>
 </resources>
