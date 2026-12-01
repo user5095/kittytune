@@ -25,6 +25,7 @@ import java.io.BufferedReader
 import java.lang.reflect.Type
 
 object LikeRepository {
+    private val initialization = com.alananasss.kittytune.core.ProcessInitializer()
     private const val PREF_NAME = "soundtune_likes_v3"
     private const val KEY_LIKED_TRACKS = "liked_tracks_full"
     private const val KEY_LIKED_PLAYLISTS = "liked_playlists_ids"
@@ -60,17 +61,18 @@ object LikeRepository {
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing = _isSyncing.asStateFlow()
 
-    private fun addToBlacklist(trackId: Long) {
-        val current = getBlacklist().toMutableSet()
-        current.add(trackId)
-        prefs.edit().putStringSet(KEY_LOCALLY_UNLIKED_IDS, current.map { it.toString() }.toSet()).apply()
+    private val blacklistLock = Any()
+
+    private fun updateBlacklist(ids: Collection<Long>, liked: Boolean) = synchronized(blacklistLock) {
+        updateLikeBlacklist(ids, liked,
+            read = { prefs.getStringSet(KEY_LOCALLY_UNLIKED_IDS, emptySet()).orEmpty() },
+            write = { prefs.edit().putStringSet(KEY_LOCALLY_UNLIKED_IDS, it).apply() },
+        )
     }
 
-    private fun removeFromBlacklist(trackId: Long) {
-        val current = getBlacklist().toMutableSet()
-        current.remove(trackId)
-        prefs.edit().putStringSet(KEY_LOCALLY_UNLIKED_IDS, current.map { it.toString() }.toSet()).apply()
-    }
+    private fun addToBlacklist(trackId: Long) = updateBlacklist(listOf(trackId), liked = false)
+
+    private fun removeFromBlacklist(trackId: Long) = updateBlacklist(listOf(trackId), liked = true)
 
     private fun getBlacklist(): Set<Long> {
         return prefs.getStringSet(KEY_LOCALLY_UNLIKED_IDS, emptySet())?.mapNotNull { it.toLongOrNull() }?.toSet()
@@ -79,14 +81,10 @@ object LikeRepository {
 
     private lateinit var playerPrefs: com.alananasss.kittytune.data.local.PlayerPreferences
 
-    @Volatile private var initialized = false
     /** Whether [init] ran in this process (likes loaded from storage). */
-    val isReady: Boolean get() = ::prefs.isInitialized
+    val isReady: Boolean get() = initialization.isInitialized
 
-    fun init(context: Context) {
-        // Called from both MainActivity and PlaybackService: parse the likes file only once.
-        if (initialized) return
-        initialized = true
+    fun init(context: Context) = initialization.initialize {
         appContext = context.applicationContext
         prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         api = RetrofitClient.create(context)
@@ -98,6 +96,11 @@ object LikeRepository {
             com.alananasss.kittytune.data.sync.SyncLikes.seedMissing()
             com.alananasss.kittytune.data.sync.SyncLikes.seedMissingPlaylists()
         }
+    }
+
+    /** Prewarm without exposing partially loaded likes to callers of init. */
+    fun preload(context: Context) {
+        scope.launch { init(context.applicationContext) }
     }
 
     private suspend fun getUserId(): Long? {
@@ -193,7 +196,7 @@ object LikeRepository {
         if (toLike.isEmpty()) return 0
 
         val now = System.currentTimeMillis()
-        toLike.forEach { removeFromBlacklist(it.id) }
+        updateBlacklist(toLike.map { it.id }, liked = true)
         updateLikedTracks { current ->
             val byId = current.associateBy { it.id }.toMutableMap()
             for (track in toLike) {
@@ -496,7 +499,7 @@ object LikeRepository {
      */
     fun applyRemoteLikesBatch(tracks: List<Pair<Track, Long>>) {
         if (tracks.isEmpty()) return
-        tracks.forEach { removeFromBlacklist(it.first.id) }
+        updateBlacklist(tracks.map { it.first.id }, liked = true)
         updateLikedTracks { current ->
             val trackMap = current.associateBy { it.id }.toMutableMap()
             val now = System.currentTimeMillis()
@@ -533,7 +536,7 @@ object LikeRepository {
      */
     fun applyRemoteUnlikesBatch(trackIds: Set<Long>) {
         if (trackIds.isEmpty()) return
-        trackIds.forEach { addToBlacklist(it) }
+        updateBlacklist(trackIds, liked = false)
         updateLikedTracks { it.filterNot { t -> t.id in trackIds } }
         saveLikedTracks()
     }
@@ -625,6 +628,7 @@ object LikeRepository {
 
     private fun loadFromStorage() {
         var loadedList: List<Track>? = null
+        var loadedLegacyPreferences = false
         val file = File(appContext.filesDir, LIKED_TRACKS_FILE)
         if (file.exists()) {
             try {
@@ -643,6 +647,7 @@ object LikeRepository {
             if (json != null) {
                 try {
                     loadedList = gson.fromJson<Array<Track>>(json, Array<Track>::class.java)?.filterNotNull()
+                    loadedLegacyPreferences = loadedList != null
                     prefs.edit().remove(KEY_LIKED_TRACKS).apply()
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -651,20 +656,10 @@ object LikeRepository {
         }
 
         if (loadedList != null) {
-            val now = System.currentTimeMillis()
-            var migrated = false
-            val migratedList = loadedList.mapIndexed { index, track ->
-                if (track.likedAt == null || track.likedAt == 0L) {
-                    migrated = true
-                    track.copy(likedAt = now - (index * 1000))
-                } else {
-                    track
-                }
-            }
-            val blacklist = getBlacklist()
-            _likedTracks.value = migratedList.filter { !blacklist.contains(it.id) }
-            _likedTrackIds.value = _likedTracks.value.mapTo(HashSet(_likedTracks.value.size)) { it.id }
-            saveLikedTracks()
+            val restored = prepareStoredLikes(loadedList, getBlacklist(), System.currentTimeMillis())
+            _likedTracks.value = restored.tracks
+            _likedTrackIds.value = restored.tracks.mapTo(HashSet(restored.tracks.size)) { it.id }
+            if (restored.changed || loadedLegacyPreferences) saveLikedTracks()
         }
 
         val savedPlaylistIds =

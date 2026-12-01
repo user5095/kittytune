@@ -46,6 +46,11 @@ import com.zionhuang.innertube.models.YouTubeLocale
     class MainActivity : ComponentActivity() {
 
         private var rawBaseContext: Context? = null
+        private var startupComplete = false
+        private var startupDrawGate: android.view.ViewTreeObserver.OnPreDrawListener? = null
+        private var startupIntent: Intent? = null
+        private var startupReadTogether = true
+        private val pendingStartupIntents = java.util.ArrayDeque<Intent>()
 
         fun getPrintManager(): android.print.PrintManager? =
             rawBaseContext?.getSystemService(android.print.PrintManager::class.java)
@@ -79,6 +84,8 @@ import com.zionhuang.innertube.models.YouTubeLocale
         private val shouldOpenSearch = _shouldOpenSearch.asStateFlow()
         private val _initialSearchQuery = MutableStateFlow<String?>(null)
         private val initialSearchQuery = _initialSearchQuery.asStateFlow()
+        private val _pendingTogetherCode = MutableStateFlow<String?>(null)
+        private val pendingTogetherCode = _pendingTogetherCode.asStateFlow()
         private var showPopups by mutableStateOf(false)
         private var customFontEnabledState by mutableStateOf(false)
         private var fontWghtState by mutableIntStateOf(400)
@@ -90,6 +97,8 @@ import com.zionhuang.innertube.models.YouTubeLocale
 
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
+            // Only prewarm for an Activity launch, not widget/background-only processes.
+            LikeRepository.preload(applicationContext)
 
             enableEdgeToEdge(
                 statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
@@ -104,10 +113,38 @@ import com.zionhuang.innertube.models.YouTubeLocale
                 window.isNavigationBarContrastEnforced = false
             }
 
-            // Initialize Data Layer Singletons
             Config.init(applicationContext)
             com.alananasss.kittytune.audio.haptics.HapticUtil.initialize(applicationContext)
-            LikeRepository.init(applicationContext)
+            _pendingTogetherCode.value = savedInstanceState?.getString("pending_together_code")
+            @Suppress("DEPRECATION")
+            val restoredInitialIntent = savedInstanceState?.getParcelable<Intent>("startup_initial_intent")
+            startupIntent = restoredInitialIntent ?: intent
+            startupReadTogether = savedInstanceState?.getBoolean("startup_read_together", false) ?: true
+            @Suppress("DEPRECATION")
+            val restoredIntents = savedInstanceState?.getParcelableArrayList<Intent>("startup_pending_intents")
+            restoredIntents?.let { pendingStartupIntents.addAll(it) }
+            // Keep the existing launch window until the original screen is ready; IO
+            // remains asynchronous without introducing an empty-library/blank first frame.
+            val content = findViewById<android.view.View>(android.R.id.content)
+            startupDrawGate = object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (!startupComplete) return false
+                    content.viewTreeObserver.removeOnPreDrawListener(this)
+                    startupDrawGate = null
+                    return true
+                }
+            }.also { content.viewTreeObserver.addOnPreDrawListener(it) }
+            lifecycleScope.launch {
+                // Keep parsing and any wait for prewarming off Main. Nothing writable is
+                // displayed before likes are ready, so a late load cannot erase user actions.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LikeRepository.init(applicationContext)
+                }
+                completeStartup(savedInstanceState)
+            }
+        }
+
+        private fun completeStartup(savedInstanceState: Bundle?) {
             com.alananasss.kittytune.data.SocialProofRepository.init(applicationContext)
             com.alananasss.kittytune.data.VibesRepository.init(applicationContext)
             DownloadManager.init(applicationContext)
@@ -132,7 +169,11 @@ import com.zionhuang.innertube.models.YouTubeLocale
 
             refreshThemeState()
 
-            handleIntent(intent)
+            _pendingTogetherCode.value = savedInstanceState?.getString("pending_together_code")
+            startupComplete = true
+            handleIntent(startupIntent, readTogetherInvite = startupReadTogether)
+            while (pendingStartupIntents.isNotEmpty()) handleIntent(pendingStartupIntents.removeFirst())
+            startupIntent = null
 
             val activeLocale = LocaleUtils.getLocale(this)
             YouTube.locale = YouTubeLocale(
@@ -148,6 +189,7 @@ import com.zionhuang.innertube.models.YouTubeLocale
             setContent {
                 val openSearchState by shouldOpenSearch.collectAsState()
                 val initialQueryState by initialSearchQuery.collectAsState()
+                val pendingTogetherState by pendingTogetherCode.collectAsState()
                 val scope = rememberCoroutineScope()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -223,6 +265,10 @@ import com.zionhuang.innertube.models.YouTubeLocale
                                 onSearchHandled = {
                                     _shouldOpenSearch.value = false
                                     _initialSearchQuery.value = null
+                                },
+                                pendingTogetherCode = pendingTogetherState,
+                                onTogetherHandled = {
+                                    _pendingTogetherCode.value = null
                                 }
                             )
                             com.alananasss.kittytune.ui.common.CoverViewerOverlay()
@@ -232,13 +278,23 @@ import com.zionhuang.innertube.models.YouTubeLocale
             }
         }
 
-        override fun onNewIntent(intent: Intent) {
+        public override fun onNewIntent(intent: Intent) {
             super.onNewIntent(intent)
             setIntent(intent)
-            handleIntent(intent)
+            if (startupComplete) handleIntent(intent) else pendingStartupIntents.addLast(intent)
         }
 
-        private fun handleIntent(intent: Intent?) {
+        override fun onSaveInstanceState(outState: Bundle) {
+            super.onSaveInstanceState(outState)
+            outState.putString("pending_together_code", _pendingTogetherCode.value)
+            if (!startupComplete) {
+                outState.putParcelable("startup_initial_intent", startupIntent)
+                outState.putBoolean("startup_read_together", startupReadTogether)
+                outState.putParcelableArrayList("startup_pending_intents", ArrayList(pendingStartupIntents))
+            }
+        }
+
+        private fun handleIntent(intent: Intent?, readTogetherInvite: Boolean = true) {
             if (intent == null) return
 
             val action = intent.action
@@ -262,9 +318,15 @@ import com.zionhuang.innertube.models.YouTubeLocale
                 intent.removeExtra("open_search")
             }
 
-            // 2. Capture SoundCloud OAuth callback redirects & gem imports
+            // 2. Capture Listen Along deep links, SoundCloud OAuth callback redirects & gem imports
             val data = intent.data
             if (data != null) {
+                val togetherCode = com.alananasss.kittytune.data.together.TogetherLinks.extractCodeFromUri(data)
+                if (togetherCode != null) {
+                    if (readTogetherInvite) _pendingTogetherCode.value = togetherCode
+                    return
+                }
+
                 val code = data.getQueryParameter("code")
                 if (code != null) {
                     com.alananasss.kittytune.data.AuthFlowManager.setAuthCode(code)
@@ -329,7 +391,9 @@ import com.zionhuang.innertube.models.YouTubeLocale
         }
 
         override fun onDestroy() {
-            sharedPrefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+            startupDrawGate?.let { window.decorView.viewTreeObserver.removeOnPreDrawListener(it) }
+            startupDrawGate = null
+            if (::sharedPrefs.isInitialized) sharedPrefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
             super.onDestroy()
         }
     }

@@ -59,7 +59,10 @@ import com.alananasss.kittytune.ui.common.SettingsGroupTitle
 import com.alananasss.kittytune.ui.common.SettingsItem
 import com.alananasss.kittytune.ui.common.SettingsScaffold
 import com.alananasss.kittytune.ui.common.Slider
+import com.alananasss.kittytune.ui.common.SplitSettingsItem
+import com.alananasss.kittytune.ui.common.TrackRemovalMethodDialog
 import com.alananasss.kittytune.ui.common.getSettingsShape
+import com.alananasss.kittytune.ui.common.trackRemovalMethodIcon
 import com.alananasss.kittytune.ui.theme.KittyTuneDefaultSeedColor
 import com.materialkolor.PaletteStyle
 import com.materialkolor.rememberDynamicColorScheme
@@ -121,6 +124,10 @@ fun AppearanceSettingsScreen(
     var lyricsUnderCover by remember { mutableStateOf(prefs.getLyricsUnderCoverEnabled()) }
     var animatedCovers by remember { mutableStateOf(prefs.getAnimatedCoversEnabled()) }
     var animatedCoversFadeUi by remember { mutableStateOf(prefs.getAnimatedCoversFadeUiEnabled()) }
+    val gyroscopeCovers by remember(prefs) { prefs.getGyroscopeCoversFlow() }
+        .collectAsState(initial = prefs.getGyroscopeCoversEnabled())
+    val gyroFlatCover by remember(prefs) { prefs.getGyroscopeFlatCoverFlow() }
+        .collectAsState(initial = prefs.getGyroscopeFlatCover())
     var animatedArtistProfiles by remember { mutableStateOf(prefs.getAnimatedArtistProfilesEnabled()) }
     var libraryCategoryLayout by remember { mutableStateOf(prefs.getLibraryCategoryLayout()) }
     var achievementPopupsEnabled by remember { mutableStateOf(prefs.getAchievementPopupsEnabled()) }
@@ -128,6 +135,10 @@ fun AppearanceSettingsScreen(
     var showHomeYourMix by remember { mutableStateOf(prefs.getShowHomeYourMix()) }
     var showHomeMyWave by remember { mutableStateOf(prefs.getShowHomeMyWave()) }
     var showHomeCharts by remember { mutableStateOf(prefs.getShowHomeCharts()) }
+
+    var feedVideoSamples by remember { mutableStateOf(prefs.getFeedVideoSamplesEnabled()) }
+    var feedOfficialOnly by remember { mutableStateOf(prefs.getFeedOfficialOnlyEnabled()) }
+
 
     var showFontConfigDialog by remember { mutableStateOf(false) }
     var showCategoryLayoutDialog by remember { mutableStateOf(false) }
@@ -339,54 +350,14 @@ fun AppearanceSettingsScreen(
     }
 
     if (showTrackRemovalDialog) {
-        AlertDialog(
-            onDismissRequest = { showTrackRemovalDialog = false },
-            title = {
-                Text(
-                    text = stringResource(R.string.pref_track_removal_title),
-                    fontWeight = FontWeight.Bold
-                )
+        TrackRemovalMethodDialog(
+            selectedMethod = trackRemovalMethod,
+            onMethodSelected = { method ->
+                trackRemovalMethod = method
+                prefs.setTrackRemovalMethod(method)
+                showTrackRemovalDialog = false
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TrackRemovalMethod.entries.forEach { method ->
-                        val isSelected = trackRemovalMethod == method
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .hapticClickable {
-                                    trackRemovalMethod = method
-                                    prefs.setTrackRemovalMethod(method)
-                                    showTrackRemovalDialog = false
-                                }
-                                .padding(vertical = 10.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = isSelected,
-                                onClick = null
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                text = stringResource(
-                                    when (method) {
-                                        TrackRemovalMethod.SWIPE_AND_MENU -> R.string.track_removal_swipe_and_menu
-                                        TrackRemovalMethod.MENU_ONLY -> R.string.track_removal_menu_only
-                                    }
-                                ),
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = hapticAction(HapticKind.UI) { showTrackRemovalDialog = false }) {
-                    Text(stringResource(R.string.btn_close))
-                }
-            }
+            onDismissRequest = { showTrackRemovalDialog = false }
         )
     }
 
@@ -403,15 +374,19 @@ fun AppearanceSettingsScreen(
             "pref_app_icon" to 2,
             "pref_animated_covers" to 3,
             "pref_animated_covers_fade_ui" to 3,
+            "pref_gyroscope_covers" to 3,
+            "pref_gyro_flat_cover" to 3,
             "pref_animated_artist_profiles" to 3,
             "pref_lyrics_under_cover" to 3,
-            "pref_library_category_layout" to 4,
-            "pref_track_removal" to 4,
-            "pref_achievement_popups" to 4,
-            "pref_home_listening_stats" to 5,
-            "pref_home_your_mix" to 5,
-            "pref_home_my_wave" to 5,
-            "pref_home_charts" to 5
+            "pref_feed_official_only" to 4,
+            "pref_feed_video_samples" to 4,
+            "pref_library_category_layout" to 5,
+            "pref_track_removal" to 5,
+            "pref_achievement_popups" to 5,
+            "pref_home_listening_stats" to 6,
+            "pref_home_your_mix" to 6,
+            "pref_home_my_wave" to 6,
+            "pref_home_charts" to 6
         )
     )
 
@@ -660,6 +635,32 @@ fun AppearanceSettingsScreen(
                         add { shape ->
                             SettingsItem(
                                 shape = shape,
+                                title = stringResource(R.string.pref_gyroscope_covers),
+                                subtitle = stringResource(R.string.pref_gyroscope_covers_desc),
+                                icon = Icons.Rounded.Layers,
+                                hasSwitch = true,
+                                switchState = gyroscopeCovers,
+                                onSwitchChange = prefs::setGyroscopeCoversEnabled,
+                                highlightKey = "pref_gyroscope_covers"
+                            )
+                        }
+                        if (gyroscopeCovers) {
+                            add { shape ->
+                                SettingsItem(
+                                    shape = shape,
+                                    title = stringResource(R.string.pref_gyro_flat_cover),
+                                    subtitle = stringResource(R.string.pref_gyro_flat_cover_desc),
+                                    icon = Icons.Rounded.CropSquare,
+                                    hasSwitch = true,
+                                    switchState = gyroFlatCover,
+                                    onSwitchChange = prefs::setGyroscopeFlatCover,
+                                    highlightKey = "pref_gyro_flat_cover"
+                                )
+                            }
+                        }
+                        add { shape ->
+                            SettingsItem(
+                                shape = shape,
                                 title = stringResource(R.string.pref_animated_artist_profiles),
                                 subtitle = stringResource(R.string.pref_animated_artist_profiles_desc),
                                 icon = Icons.Rounded.AccountCircle,
@@ -691,6 +692,45 @@ fun AppearanceSettingsScreen(
                 )
             }
 
+            // Section: Feed visuals — what moves on the active feed card
+            item {
+                SettingsGroup(
+                    title = stringResource(R.string.settings_group_feed),
+                    items = buildList {
+                        add { shape ->
+                            SettingsItem(
+                                shape = shape,
+                                title = stringResource(R.string.pref_feed_official_only),
+                                subtitle = stringResource(R.string.pref_feed_official_only_desc),
+                                icon = Icons.Rounded.Verified,
+                                hasSwitch = true,
+                                switchState = feedOfficialOnly,
+                                onSwitchChange = {
+                                    feedOfficialOnly = it
+                                    prefs.setFeedOfficialOnlyEnabled(it)
+                                },
+                                highlightKey = "pref_feed_official_only"
+                            )
+                        }
+                        add { shape ->
+                            SettingsItem(
+                                shape = shape,
+                                title = stringResource(R.string.pref_feed_video_samples),
+                                subtitle = stringResource(R.string.pref_feed_video_samples_desc),
+                                icon = Icons.Rounded.PlayArrow,
+                                hasSwitch = true,
+                                switchState = feedVideoSamples,
+                                onSwitchChange = {
+                                    feedVideoSamples = it
+                                    prefs.setFeedVideoSamplesEnabled(it)
+                                },
+                                highlightKey = "pref_feed_video_samples"
+                            )
+                        }
+                    }
+                )
+            }
+
             // Section: Layouts & UI Display
             item {
                 SettingsGroup(
@@ -708,17 +748,17 @@ fun AppearanceSettingsScreen(
                         },
 
                         { shape ->
-                            SettingsItem(
+                            SplitSettingsItem(
                                 shape = shape,
                                 title = stringResource(R.string.pref_track_removal_title),
-                                subtitle = stringResource(
-                                    when (trackRemovalMethod) {
-                                        TrackRemovalMethod.SWIPE_AND_MENU -> R.string.track_removal_swipe_and_menu
-                                        TrackRemovalMethod.MENU_ONLY -> R.string.track_removal_menu_only
-                                    }
-                                ),
-                                icon = Icons.Rounded.DeleteSweep,
+                                subtitle = stringResource(trackRemovalMethod.titleRes),
+                                icon = trackRemovalMethodIcon(trackRemovalMethod),
                                 onClick = hapticAction(HapticKind.UI) { showTrackRemovalDialog = true },
+                                switchState = trackRemovalMethod.isRemovalAllowed,
+                                onSwitchChange = { enabled ->
+                                    prefs.setTrackRemovalEnabled(enabled)
+                                    trackRemovalMethod = prefs.getTrackRemovalMethod()
+                                },
                                 highlightKey = "pref_track_removal"
                             )
                         },

@@ -13,6 +13,7 @@ import com.alananasss.kittytune.domain.*
 import com.mpatric.mp3agic.ID3v24Tag
 import com.mpatric.mp3agic.Mp3File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.debounce
@@ -33,6 +34,7 @@ import android.util.Base64
 import com.alananasss.kittytune.data.upload.ArtworkUploadRequest
 
 object DownloadManager {
+    private val initialization = com.alananasss.kittytune.core.ProcessInitializer()
     const val LIKES_BATCH_ID = -1L
 
     private const val CONCURRENT_DOWNLOAD_LIMIT = 2
@@ -45,6 +47,7 @@ object DownloadManager {
 
     private val api: SoundCloudApi by lazy { RetrofitClient.create(context) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val maintenance = com.alananasss.kittytune.core.CoalescingTask(scope)
     private val baseClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -141,15 +144,23 @@ object DownloadManager {
     private val batchTrackIds = ConcurrentHashMap<Long, Set<Long>>()
 
     fun init(ctx: Context) {
-        context = ctx.applicationContext
-        database = AppDatabase.getDatabase(context)
-        prefs = PlayerPreferences(context)
+        initialization.initialize {
+            context = ctx.applicationContext
+            database = AppDatabase.getDatabase(context)
+            prefs = PlayerPreferences(context)
 
-        downloadedIds = database.downloadDao().getAllTracks()
-            .map { list -> list.map { it.id }.toSet() }
-            .stateIn(scope = scope, started = SharingStarted.Eagerly, initialValue = emptySet())
+            downloadedIds = database.downloadDao().getDownloadedTrackIds()
+                .map { ids -> ids.toSet() }
+                .distinctUntilChanged()
+                .stateIn(scope = scope, started = SharingStarted.Eagerly, initialValue = emptySet())
+        }
+        refreshStoredLibrary()
+    }
 
-        scope.launch {
+    private fun refreshStoredLibrary() {
+        // Keep the original per-entry integrity/metadata checks, coalescing overlapping
+        // Activity/service requests instead of accumulating concurrent repair passes.
+        maintenance.launch {
             try {
                 val dao = database.downloadDao()
                 dao.fixNegativeIdPlaylistsUserCreated()
@@ -408,9 +419,9 @@ object DownloadManager {
 
     suspend fun removeAllContent(includeAudio: Boolean, includeImages: Boolean) {
         withContext(Dispatchers.IO) {
-            val allTracks = database.downloadDao().getAllTracks().first()
+            val allTracks = database.downloadDao().getAllStoredTracksList()
             allTracks.forEach { track ->
-                if (track.id > 0) {
+                if (!track.isUserLocalMedia) {
                     var updatedTrack = track
                     var changed = false
                     if (includeAudio && track.localAudioPath.isNotEmpty()) {
@@ -508,8 +519,8 @@ object DownloadManager {
                 needsUpdate = true
             }
         }
-        if (existingTrack.artworkUrl.isBlank() && !track.fullResArtwork.isNullOrBlank()) {
-            updated = updated.copy(artworkUrl = track.fullResArtwork)
+        if (existingTrack.artworkUrl.isBlank() && track.catalogArtwork.isNotBlank()) {
+            updated = updated.copy(artworkUrl = track.catalogArtwork)
             needsUpdate = true
         }
         if (needsUpdate) {
@@ -1028,40 +1039,6 @@ object DownloadManager {
                 }
             }
 
-            if (playlistToDelete != null) {
-                val folderName = sanitizeFilename(playlistToDelete.title)
-                val customUriStr = prefs.getDownloadLocation()
-
-                if (customUriStr != null) {
-                    try {
-                        val treeUri = Uri.parse(customUriStr)
-                        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-                        val playlistDir = rootDoc?.findFile(folderName)
-                        if (playlistDir != null && playlistDir.isDirectory) {
-                            playlistDir.delete()
-                        }
-                    } catch (e: Exception) {
-                        Log.e(
-                            "DownloadManager",
-                            "Failed to delete playlist folder from external storage: $folderName",
-                            e
-                        )
-                    }
-                } else {
-                    try {
-                        val playlistDir = File(context.filesDir, folderName)
-                        if (playlistDir.exists() && playlistDir.isDirectory) {
-                            playlistDir.deleteRecursively()
-                        }
-                    } catch (e: Exception) {
-                        Log.e(
-                            "DownloadManager",
-                            "Failed to delete playlist folder from internal storage: $folderName",
-                            e
-                        )
-                    }
-                }
-            }
             val playlistTracks = dao.getTracksForPlaylistSync(playlistId)
 
             dao.deletePlaylist(playlistId)
@@ -1072,6 +1049,7 @@ object DownloadManager {
             }
 
             playlistTracks.forEach { track ->
+                if (track.isUserLocalMedia) return@forEach
                 val remainingRefCount = dao.getPlaylistRefCount(track.id)
                 val remainingDownloadedRefCount = dao.getDownloadedPlaylistRefCount(track.id, excludePlaylistId = playlistId)
                 if (remainingRefCount == 0 && track.id != 0L) {
@@ -1120,38 +1098,6 @@ object DownloadManager {
             val dao = database.downloadDao()
             val playlist = dao.getPlaylist(playlistId)
             if (playlist != null) {
-                val folderName = sanitizeFilename(playlist.title)
-                val customUriStr = prefs.getDownloadLocation()
-
-                if (customUriStr != null) {
-                    try {
-                        val treeUri = Uri.parse(customUriStr)
-                        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
-                        val playlistDir = rootDoc?.findFile(folderName)
-                        if (playlistDir != null && playlistDir.isDirectory) {
-                            playlistDir.delete()
-                        }
-                    } catch (e: Exception) {
-                        Log.e(
-                            "DownloadManager",
-                            "Failed to delete playlist folder from external storage: $folderName",
-                            e
-                        )
-                    }
-                } else {
-                    try {
-                        val playlistDir = File(context.filesDir, folderName)
-                        if (playlistDir.exists() && playlistDir.isDirectory) {
-                            playlistDir.deleteRecursively()
-                        }
-                    } catch (e: Exception) {
-                        Log.e(
-                            "DownloadManager",
-                            "Failed to delete playlist folder from internal storage: $folderName",
-                            e
-                        )
-                    }
-                }
                 dao.setPlaylistDownloaded(playlistId, false)
             }
 
@@ -1168,7 +1114,7 @@ object DownloadManager {
                     val otherDownloadedRefs = dao.getDownloadedPlaylistRefCount(trackId, excludePlaylistId = playlistId)
                     if (otherDownloadedRefs == 0) {
                         val local = dao.getTrack(trackId)
-                        if (local != null) {
+                        if (local != null && !local.isUserLocalMedia) {
                             deleteFileByPath(local.localAudioPath)
                             val refCount = dao.getPlaylistRefCount(trackId)
                             if (refCount > 0 || isUserOrLiked) {
@@ -1204,7 +1150,7 @@ object DownloadManager {
                     val downloadedRefs = dao.getDownloadedPlaylistRefCount(track.id, excludePlaylistId = -1L)
                     if (downloadedRefs == 0) {
                         val local = dao.getTrack(track.id)
-                        if (local != null) {
+                        if (local != null && !local.isUserLocalMedia) {
                             deleteFileByPath(local.localAudioPath)
                             val refCount = dao.getPlaylistRefCount(track.id)
                             if (refCount > 0) {
@@ -1817,7 +1763,7 @@ object DownloadManager {
     }
 
     private suspend fun saveArtworkForTrack(track: Track, tempImageFile: File, internalArtFile: File): String {
-        var url = track.fullResArtwork.ifBlank { track.artworkUrl ?: "" }
+        var url = track.catalogArtwork.ifBlank { track.artworkUrl ?: "" }
         if (url.startsWith("/") || url.startsWith("file://")) {
             val localFile = File(url.removePrefix("file://"))
             if (!localFile.exists() || localFile.length() == 0L) {
@@ -1905,8 +1851,10 @@ object DownloadManager {
             val dao = database.downloadDao()
             val track = dao.getTrack(trackId)
             if (track != null) {
-                deleteFileByPath(track.localAudioPath)
-                deleteFileByPath(track.localArtworkPath)
+                if (!track.isUserLocalMedia) {
+                    deleteFileByPath(track.localAudioPath)
+                    deleteFileByPath(track.localArtworkPath)
+                }
                 val refCount = dao.getPlaylistRefCount(trackId)
                 if (refCount > 0) {
                     dao.updateTrack(track.copy(localAudioPath = "", localArtworkPath = ""))
@@ -2030,4 +1978,3 @@ object DownloadManager {
         _libraryUpdated.tryEmit(Unit)
     }
 }
-

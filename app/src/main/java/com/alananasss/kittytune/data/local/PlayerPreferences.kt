@@ -11,6 +11,8 @@ import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.ui.player.AudioEffectsState
+import com.alananasss.kittytune.ui.player.AudioFxPreset
+import com.alananasss.kittytune.ui.player.AudioFxPresetActivation
 import com.alananasss.kittytune.ui.player.EqualizerState
 import com.alananasss.kittytune.data.audio.SavedEqProfile
 import com.alananasss.kittytune.ui.player.PlaybackContext
@@ -89,7 +91,7 @@ enum class AppleMusicControlsAlign { RIGHT, CENTER_LOW }
 
 // Apple Music player: how the artwork is presented in portrait.
 
-enum class AppleMusicPortraitArt { FULL_BLEED, SQUARE }
+enum class AppleMusicPortraitArt { FULL_BLEED, SQUARE, NO_ARTWORK }
 
 // Mini player look: the mini-style pill (modern) or the previous KittyTune strip (classic). */
 enum class MiniPlayerStyle {
@@ -299,12 +301,29 @@ enum class AppLanguage(val code: String) {
     RUSSIAN("ru"),
     VIETNAMESE("vi"),
     ITALIAN("it"),
-    TURKISH("tr")
+    TURKISH("tr"),
+    BRAZILIAN_PORTUGUESE("pt-BR")
 }
 
-enum class TrackRemovalMethod {
-    SWIPE_AND_MENU,
-    MENU_ONLY
+enum class TrackRemovalMethod(
+    @StringRes val titleRes: Int,
+    @StringRes val descRes: Int
+) {
+    SWIPE_AND_MENU(
+        titleRes = R.string.track_removal_swipe_and_menu,
+        descRes = R.string.track_removal_swipe_and_menu_desc
+    ),
+    MENU_ONLY(
+        titleRes = R.string.track_removal_menu_only,
+        descRes = R.string.track_removal_menu_only_desc
+    ),
+    DISABLED(
+        titleRes = R.string.track_removal_disabled,
+        descRes = R.string.track_removal_disabled_desc
+    );
+
+    val isSwipeEnabled: Boolean get() = this == SWIPE_AND_MENU
+    val isRemovalAllowed: Boolean get() = this != DISABLED
 }
 
 enum class PlayerBarStyle { DEFAULT, ROUNDED, FLOATING }
@@ -372,6 +391,7 @@ class PlayerPreferences(context: Context) {
             "edit_track",
             "track_radio",
             "share",
+            "listen_together",
             "remove_from_playlist",
             "sleep_timer",
             "download"
@@ -435,6 +455,8 @@ class PlayerPreferences(context: Context) {
         private const val KEY_TRACK_JSON = "last_track_json"
         private const val KEY_POSITION = "last_position"
         private const val KEY_EFFECTS = "audio_effects"
+        private const val KEY_AUDIO_FX_PRESETS = "audio_fx_presets"
+        private const val KEY_AUDIO_FX_PRESET_ACTIVATION = "audio_fx_preset_activation"
         private const val KEY_CONTEXT_JSON = "last_context_json"
         private const val KEY_SHUFFLE_MODE = "shuffle_mode_enabled"
         private const val KEY_REPEAT_MODE = "repeat_mode_state"
@@ -443,6 +465,7 @@ class PlayerPreferences(context: Context) {
         private const val KEY_AUDIO_QUALITY = "audio_quality_pref"
         private const val KEY_PERSISTENT_QUEUE = "persistent_queue_enabled"
         private const val KEY_QUEUE_PRESERVE_UPCOMING_ON_JUMP = "queue_preserve_upcoming_on_jump"
+        private const val KEY_KEEP_PLAYED_TRACKS_VISIBLE = "keep_played_tracks_visible"
         private const val KEY_QUEUE_AUTO_ARCHIVE = "queue_auto_archive"
         private const val KEY_START_DESTINATION = "start_destination_pref"
         const val KEY_DYNAMIC_THEME = "dynamic_theme_enabled"
@@ -478,16 +501,19 @@ class PlayerPreferences(context: Context) {
         private const val KEY_LYRICS_UNDER_COVER_ALWAYS_VISIBLE = "lyrics_under_cover_always_visible"
         private const val KEY_DISCORD_TOKEN = "discord_token"
         private const val KEY_DISCORD_USERNAME = "discord_username"
+        const val KEY_DISCORD_AVATAR_URL = "discord_avatar_url"
         private const val KEY_DISCORD_ENABLED = "discord_rpc_enabled"
         private const val KEY_PRECISE_LYRICS_SEARCH = "precise_lyrics_search_enabled"
         private const val KEY_EARRAPE_WARNING = "has_seen_earrape_warning"
         private const val KEY_SAVE_POSITION = "save_position_enabled"
         private const val KEY_SOUNDCLOUD_HISTORY_SYNC = "soundcloud_history_sync_enabled"
-        private const val KEY_PINNED_AUDIO_FX = "pinned_audio_fx_list"
+        private const val KEY_LEGACY_PINNED_AUDIO_FX = "pinned_audio_fx_list"
+        private const val KEY_PINNED_AUDIO_FX = "pinned_audio_fx_list_v2"
         val DEFAULT_PINNED_AUDIO_FX = listOf("bass_boost", "earrape", "eight_d", "muffled", "reverb", "rain")
         private const val KEY_ANDROID_AUTO_SYNCED_LYRICS = "android_auto_synced_lyrics"
         const val KEY_ANIMATED_COVERS_ENABLED = "animated_covers_enabled"
         const val KEY_ANIMATED_COVERS_FADE_UI = "animated_covers_fade_ui"
+        const val KEY_FEED_OFFICIAL_ONLY_ENABLED = "feed_official_only_enabled"
         const val KEY_GYROSCOPE_COVERS_ENABLED = "gyroscope_covers_enabled"
         const val KEY_GYROSCOPE_FLAT_COVER = "gyroscope_flat_cover"
         const val KEY_ANIMATED_ARTIST_PROFILES_ENABLED = "animated_artist_profiles_enabled"
@@ -531,6 +557,8 @@ class PlayerPreferences(context: Context) {
 
         private const val KEY_DISCORD_ASSET_LOGO = "discord_asset_logo"
         private const val KEY_DISCORD_STATUS_DISPLAY = "discord_status_display"
+        private const val KEY_DISCORD_LISTEN_ALONG = "discord_listen_along_enabled"
+        private const val KEY_DISCORD_AUTO_LIVE = "discord_auto_live_enabled"
         private const val KEY_CUSTOM_FONT_ENABLED = "custom_font_enabled"
         private const val KEY_FONT_WGHT = "font_wght"
         private const val KEY_FONT_WDTH = "font_wdth"
@@ -582,6 +610,7 @@ class PlayerPreferences(context: Context) {
         private const val KEY_AUTOMIX_START_OFFSET_CUSTOM_SEC = "automix_start_offset_custom_sec"
         private const val KEY_CACHED_USER_ID = "cached_user_id"
         private const val KEY_CACHED_USERNAME = "cached_username"
+        private const val KEY_CACHED_AVATAR_URL = "cached_avatar_url"
         const val KEY_KEY_COLOR = "key_color"
         const val KEY_COLOR_STYLE = "color_style"
         const val KEY_COLOR_SPEC = "color_spec"
@@ -618,6 +647,7 @@ class PlayerPreferences(context: Context) {
         private const val KEY_BOTTOM_MENU_ITEMS = "bottom_menu_items_csv"
         const val DEFAULT_BOTTOM_MENU_ITEMS = "home,search,genres,library"
         private const val KEY_BOTTOM_MENU_ORDER = "bottom_menu_order_csv"
+        private const val KEY_FEED_DEFAULT_OFF_CLEANUP = "feed_default_off_cleanup"
         private const val KEY_BOTTOM_MENU_FAB = "bottom_menu_fab"
         private const val KEY_BOTTOM_MENU_BLUR = "bottom_menu_blur_enabled"
         const val KEY_MINI_PLAYER_SWIPE_ACTION = "mini_player_swipe_action"
@@ -626,6 +656,7 @@ class PlayerPreferences(context: Context) {
         const val KEY_PLAYER_DESIGN = "player_design"
         private const val KEY_WAVEFORM_COMMENTS = "waveform_comments_enabled"
         private const val KEY_TRACK_REMOVAL_METHOD = "track_removal_method"
+        private const val KEY_LAST_ACTIVE_TRACK_REMOVAL_METHOD = "last_active_track_removal_method"
 
         const val KEY_APP_HAPTIC_MODE = "app_haptics_mode"
         const val KEY_HAPTICS_ENABLED = "haptics_enabled"
@@ -685,7 +716,9 @@ class PlayerPreferences(context: Context) {
         private const val KEY_PIXEL_THEME = "pixel_theme_enabled"
 
         // ── Ported feature keys ──
-        const val KEY_LYRICS_LINE_ANIMATION = "lyrics_line_animation"
+        // Use a new key so choices saved before this reset fall back to FADE.
+        const val KEY_LYRICS_LINE_ANIMATION = "lyrics_line_animation_v2"
+        private const val KEY_LYRICS_LINE_ANIMATION_FORCE_DISABLED = "lyrics_line_animation_force_disabled"
         const val KEY_INSTRUMENTAL_INDICATOR = "instrumental_indicator_style"
         const val KEY_TABLET_NAV_PLACEMENT = "tablet_nav_placement"
         const val KEY_TABLET_SIDE_PLAYER = "tablet_side_player"
@@ -697,11 +730,22 @@ class PlayerPreferences(context: Context) {
         const val KEY_MINI_PLAYER_SHOW_TRACK_BUTTONS = "mini_player_show_track_buttons"
         const val KEY_MINI_PLAYER_WIDTH = "mini_player_width"
         const val KEY_WAVY_PLAY_PAUSE = "wavy_play_pause_button"
+        const val KEY_MINI_PLAYER_CLASSIC_SHOW_COVER = "mini_player_classic_show_cover"
+        const val KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND = "mini_player_classic_cover_as_background"
+        const val KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL = "mini_player_classic_progress_fill"
+        private const val KEY_MINI_PLAYER_CLASSIC_MIGRATED = "mini_player_classic_look_migrated"
+        // Legacy keys of the older selector builds (one fixed mode, then three three-choice
+        // settings); read once by migrateLegacyClassicLook() and dropped.
+        private const val LEGACY_KEY_MINI_PLAYER_CLASSIC_MODE = "mini_player_classic_mode"
+        private const val LEGACY_KEY_MINI_PLAYER_CLASSIC_COVER = "mini_player_classic_cover"
+        private const val LEGACY_KEY_MINI_PLAYER_CLASSIC_PROGRESS = "mini_player_classic_progress"
         const val KEY_SHOW_CODEC_ON_PLAYER = "show_codec_on_player"
         const val KEY_SKIP_SILENCE = "skip_silence"
         const val KEY_INSTANT_SKIP_SILENCE = "instant_skip_silence"
         const val KEY_RESUME_ON_BLUETOOTH = "resume_on_bluetooth_connect"
         const val KEY_PAUSE_ON_MUTE = "pause_on_mute"
+        const val KEY_RESUME_ON_UNMUTE = "resume_on_unmute"
+        const val KEY_PAUSE_ON_AUDIO_FOCUS_LOSS = "pause_on_audio_focus_loss"
         const val KEY_KEEP_SCREEN_ON = "keep_screen_on_player"
         const val KEY_PAUSE_LISTEN_HISTORY = "pause_listen_history"
         const val KEY_PAUSE_SEARCH_HISTORY = "pause_search_history"
@@ -955,8 +999,22 @@ class PlayerPreferences(context: Context) {
         prefs.edit { putString(KEY_DISCORD_USERNAME, username) }
     }
 
+    fun getDiscordAvatarUrl(): String? = prefs.getString(KEY_DISCORD_AVATAR_URL, null)
+    fun setDiscordAvatarUrl(avatarUrl: String?) {
+        prefs.edit {
+            if (!avatarUrl.isNullOrBlank()) putString(KEY_DISCORD_AVATAR_URL, avatarUrl)
+            else remove(KEY_DISCORD_AVATAR_URL)
+        }
+    }
+
     fun getDiscordRpcEnabled(): Boolean = prefs.getBoolean(KEY_DISCORD_ENABLED, false)
     fun setDiscordRpcEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_DISCORD_ENABLED, enabled) }
+
+    fun getDiscordListenAlongEnabled(): Boolean = prefs.getBoolean(KEY_DISCORD_LISTEN_ALONG, true)
+    fun setDiscordListenAlongEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_DISCORD_LISTEN_ALONG, enabled) }
+
+    fun getDiscordAutoLiveEnabled(): Boolean = prefs.getBoolean(KEY_DISCORD_AUTO_LIVE, false)
+    fun setDiscordAutoLiveEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_DISCORD_AUTO_LIVE, enabled) }
 
     fun getDiscordAssetLogo(): String? = prefs.getString(KEY_DISCORD_ASSET_LOGO, null)
     fun setDiscordAssetLogo(assetId: String?) {
@@ -1030,8 +1088,15 @@ class PlayerPreferences(context: Context) {
     // ── Ported feature accessors ──────────────────────────────────────────────────
 
     fun getLyricsLineAnimation(): LyricsLineAnimation {
-        val name = prefs.getString(KEY_LYRICS_LINE_ANIMATION, LyricsLineAnimation.SWEEP.name)
-        return runCatching { LyricsLineAnimation.valueOf(name!!) }.getOrDefault(LyricsLineAnimation.SWEEP)
+        if (!prefs.getBoolean(KEY_LYRICS_LINE_ANIMATION_FORCE_DISABLED, false)) {
+            prefs.edit {
+                putString(KEY_LYRICS_LINE_ANIMATION, LyricsLineAnimation.FADE.name)
+                putBoolean(KEY_LYRICS_LINE_ANIMATION_FORCE_DISABLED, true)
+            }
+            return LyricsLineAnimation.FADE
+        }
+        val name = prefs.getString(KEY_LYRICS_LINE_ANIMATION, LyricsLineAnimation.FADE.name)
+        return runCatching { LyricsLineAnimation.valueOf(name!!) }.getOrDefault(LyricsLineAnimation.FADE)
     }
 
     fun setLyricsLineAnimation(style: LyricsLineAnimation) = prefs.edit { putString(KEY_LYRICS_LINE_ANIMATION, style.name) }
@@ -1106,6 +1171,96 @@ class PlayerPreferences(context: Context) {
         trySend(getMiniPlayerStyle())
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == KEY_MINI_PLAYER_STYLE) trySend(getMiniPlayerStyle())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    /**
+     * The two previous builds stored the classic look as choices instead of toggles: the oldest as
+     * ONE of three fixed modes, the last one as three three-choice settings. The first read after an
+     * upgrade maps whatever is stored onto the three toggles, drops the stale keys and never runs
+     * again: COVER_LEFT -> cover shown, COVER_BACKGROUND -> cover as background, PROGRESS_FILL ->
+     * hidden cover + fill; the intermediate choices map directly (hidden artwork -> off, fill -> on).
+     */
+    private fun migrateLegacyClassicLook() = synchronized(prefs) {
+        if (prefs.getBoolean(KEY_MINI_PLAYER_CLASSIC_MIGRATED, false)) return@synchronized
+        val legacyMode = prefs.getString(LEGACY_KEY_MINI_PLAYER_CLASSIC_MODE, null)
+        val legacyCover = prefs.getString(LEGACY_KEY_MINI_PLAYER_CLASSIC_COVER, null)
+        val legacyProgress = prefs.getString(LEGACY_KEY_MINI_PLAYER_CLASSIC_PROGRESS, null)
+        val (showCover, background, fill) = when (legacyMode) {
+            "COVER_BACKGROUND" -> Triple(true, true, false)
+            "PROGRESS_FILL" -> Triple(false, false, true)
+            "COVER_LEFT" -> Triple(true, false, false)
+            else -> Triple(
+                legacyCover != "HIDDEN",
+                legacyCover == "BACKGROUND",
+                legacyProgress == "FILL",
+            )
+        }
+        prefs.edit {
+            if (!prefs.contains(KEY_MINI_PLAYER_CLASSIC_SHOW_COVER)) {
+                putBoolean(KEY_MINI_PLAYER_CLASSIC_SHOW_COVER, showCover)
+            }
+            if (!prefs.contains(KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND)) {
+                putBoolean(KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND, background)
+            }
+            if (!prefs.contains(KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL)) {
+                putBoolean(KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL, fill)
+            }
+            remove(LEGACY_KEY_MINI_PLAYER_CLASSIC_MODE)
+            remove(LEGACY_KEY_MINI_PLAYER_CLASSIC_COVER)
+            remove(LEGACY_KEY_MINI_PLAYER_CLASSIC_PROGRESS)
+            putBoolean(KEY_MINI_PLAYER_CLASSIC_MIGRATED, true)
+        }
+    }
+
+    /** A small artwork sits on the left of the strip; off, the title takes the full width. */
+    fun getMiniPlayerClassicShowCover(): Boolean {
+        migrateLegacyClassicLook()
+        return prefs.getBoolean(KEY_MINI_PLAYER_CLASSIC_SHOW_COVER, true)
+    }
+
+    fun setMiniPlayerClassicShowCover(value: Boolean) = prefs.edit { putBoolean(KEY_MINI_PLAYER_CLASSIC_SHOW_COVER, value) }
+
+    fun miniPlayerClassicShowCoverFlow(): Flow<Boolean> = callbackFlow {
+        trySend(getMiniPlayerClassicShowCover())
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_MINI_PLAYER_CLASSIC_SHOW_COVER) trySend(getMiniPlayerClassicShowCover())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    /** The artwork stretches across the whole strip behind the title, white text over a scrim. */
+    fun getMiniPlayerClassicCoverAsBackground(): Boolean {
+        migrateLegacyClassicLook()
+        return prefs.getBoolean(KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND, false)
+    }
+
+    fun setMiniPlayerClassicCoverAsBackground(value: Boolean) = prefs.edit { putBoolean(KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND, value) }
+
+    fun miniPlayerClassicCoverAsBackgroundFlow(): Flow<Boolean> = callbackFlow {
+        trySend(getMiniPlayerClassicCoverAsBackground())
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_MINI_PLAYER_CLASSIC_COVER_AS_BACKGROUND) trySend(getMiniPlayerClassicCoverAsBackground())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    /** The song time as a fill sweeping across the strip; off, the familiar 2 dp progress line. */
+    fun getMiniPlayerClassicProgressFill(): Boolean {
+        migrateLegacyClassicLook()
+        return prefs.getBoolean(KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL, false)
+    }
+
+    fun setMiniPlayerClassicProgressFill(value: Boolean) = prefs.edit { putBoolean(KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL, value) }
+
+    fun miniPlayerClassicProgressFillFlow(): Flow<Boolean> = callbackFlow {
+        trySend(getMiniPlayerClassicProgressFill())
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_MINI_PLAYER_CLASSIC_PROGRESS_FILL) trySend(getMiniPlayerClassicProgressFill())
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -1214,6 +1369,21 @@ class PlayerPreferences(context: Context) {
 
     fun getPauseOnMute(): Boolean = prefs.getBoolean(KEY_PAUSE_ON_MUTE, false)
     fun setPauseOnMute(enabled: Boolean) = prefs.edit { putBoolean(KEY_PAUSE_ON_MUTE, enabled) }
+
+    fun getResumeOnUnmute(): Boolean = prefs.getBoolean(KEY_RESUME_ON_UNMUTE, true)
+    fun setResumeOnUnmute(enabled: Boolean) = prefs.edit { putBoolean(KEY_RESUME_ON_UNMUTE, enabled) }
+
+    fun getPauseOnAudioFocusLoss(): Boolean = prefs.getBoolean(KEY_PAUSE_ON_AUDIO_FOCUS_LOSS, true)
+    fun setPauseOnAudioFocusLoss(enabled: Boolean) = prefs.edit { putBoolean(KEY_PAUSE_ON_AUDIO_FOCUS_LOSS, enabled) }
+
+    fun pauseOnAudioFocusLossFlow(): Flow<Boolean> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_PAUSE_ON_AUDIO_FOCUS_LOSS || key == null) trySend(getPauseOnAudioFocusLoss())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(getPauseOnAudioFocusLoss())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     fun getKeepScreenOn(): Boolean = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
     fun setKeepScreenOn(enabled: Boolean) = prefs.edit { putBoolean(KEY_KEEP_SCREEN_ON, enabled) }
@@ -1467,8 +1637,19 @@ class PlayerPreferences(context: Context) {
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
+    fun getClipMaxHeight(): Int = prefs.getInt("clip_max_height", 720)
+    fun setClipMaxHeight(height: Int) = prefs.edit { putInt("clip_max_height", height) }
+
     fun getAnimatedCoversFadeUiEnabled(): Boolean = prefs.getBoolean(KEY_ANIMATED_COVERS_FADE_UI, false)
     fun setAnimatedCoversFadeUiEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_ANIMATED_COVERS_FADE_UI, enabled) }
+
+    /** When on, the feed shows only tracks from official artists (verified / Pro / ISRC release). */
+    fun getFeedVideoSamplesEnabled(): Boolean = prefs.getBoolean("feed_video_samples_enabled", false)
+    fun setFeedVideoSamplesEnabled(enabled: Boolean) =
+        prefs.edit { putBoolean("feed_video_samples_enabled", enabled) }
+
+    fun getFeedOfficialOnlyEnabled(): Boolean = prefs.getBoolean(KEY_FEED_OFFICIAL_ONLY_ENABLED, false)
+    fun setFeedOfficialOnlyEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_FEED_OFFICIAL_ONLY_ENABLED, enabled) }
 
     fun getGyroscopeCoversEnabled(): Boolean = prefs.getBoolean(KEY_GYROSCOPE_COVERS_ENABLED, false)
     fun setGyroscopeCoversEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_GYROSCOPE_COVERS_ENABLED, enabled) }
@@ -1663,7 +1844,7 @@ class PlayerPreferences(context: Context) {
     fun getLyricsSplitBackingVocalsEnabled(): Boolean = prefs.getBoolean(KEY_LYRICS_SPLIT_BACKING_VOCALS, true)
     fun setLyricsSplitBackingVocalsEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_LYRICS_SPLIT_BACKING_VOCALS, enabled) }
 
-    fun getLyricsRevealWordsEnabled(): Boolean = prefs.getBoolean(KEY_LYRICS_REVEAL_WORDS, true)
+    fun getLyricsRevealWordsEnabled(): Boolean = prefs.getBoolean(KEY_LYRICS_REVEAL_WORDS, false)
     fun setLyricsRevealWordsEnabled(enabled: Boolean) = prefs.edit { putBoolean(KEY_LYRICS_REVEAL_WORDS, enabled) }
 
     fun getWaveMode(): com.alananasss.kittytune.data.wave.MyWave.WaveMode =
@@ -1842,6 +2023,18 @@ class PlayerPreferences(context: Context) {
     fun getQueuePreserveUpcomingOnJump(): Boolean = prefs.getBoolean(KEY_QUEUE_PRESERVE_UPCOMING_ON_JUMP, true)
     fun setQueuePreserveUpcomingOnJump(enabled: Boolean) = prefs.edit { putBoolean(KEY_QUEUE_PRESERVE_UPCOMING_ON_JUMP, enabled) }
 
+    fun getKeepPlayedTracksVisible(): Boolean = prefs.getBoolean(KEY_KEEP_PLAYED_TRACKS_VISIBLE, false)
+    fun setKeepPlayedTracksVisible(enabled: Boolean) = prefs.edit { putBoolean(KEY_KEEP_PLAYED_TRACKS_VISIBLE, enabled) }
+
+    fun keepPlayedTracksVisibleFlow(): Flow<Boolean> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_KEEP_PLAYED_TRACKS_VISIBLE || key == null) trySend(getKeepPlayedTracksVisible())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(getKeepPlayedTracksVisible())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     fun getKeyColor(): Int = prefs.getInt(KEY_KEY_COLOR, 0)
     fun setKeyColor(color: Int) = prefs.edit { putInt(KEY_KEY_COLOR, color) }
 
@@ -1896,7 +2089,23 @@ class PlayerPreferences(context: Context) {
 
     fun getBottomMenuItems(): List<String> {
         val csv = prefs.getString(KEY_BOTTOM_MENU_ITEMS, DEFAULT_BOTTOM_MENU_ITEMS) ?: DEFAULT_BOTTOM_MENU_ITEMS
-        return csv.split(",").filter { it.isNotBlank() }
+        var items = csv.split(",").filter { it.isNotBlank() }
+        // The feed tab is disabled by default. If any previous installation received "feed"
+        // enabled automatically via the previous migration or default, clean it up once so it
+        // stays off unless explicitly enabled by the user in settings.
+        if (!prefs.getBoolean(KEY_FEED_DEFAULT_OFF_CLEANUP, false)) {
+            if ("feed" in items && (csv == "home,feed,search,genres,library" || prefs.getBoolean("feed_tab_migrated", false))) {
+                items = items.filter { it != "feed" }
+                prefs.edit {
+                    putString(KEY_BOTTOM_MENU_ITEMS, items.joinToString(","))
+                }
+            }
+            prefs.edit {
+                putBoolean(KEY_FEED_DEFAULT_OFF_CLEANUP, true)
+                remove("feed_tab_migrated")
+            }
+        }
+        return items
     }
 
     fun setBottomMenuItems(items: List<String>) =
@@ -1912,7 +2121,7 @@ class PlayerPreferences(context: Context) {
     }
 
     fun getBottomMenuOrder(): List<String> {
-        val allTabKeys = listOf("home", "search", "genres", "library", "queue")
+        val allTabKeys = listOf("home", "feed", "search", "genres", "library", "queue")
         val csv = prefs.getString(KEY_BOTTOM_MENU_ORDER, null)
         if (csv.isNullOrBlank()) {
             val currentItems = getBottomMenuItems()
@@ -2331,6 +2540,73 @@ class PlayerPreferences(context: Context) {
         prefs.edit { putString(KEY_EFFECTS, gson.toJson(state)) }
     }
 
+    fun getAudioFxPresets(): Map<String, AudioFxPreset> {
+        val json = prefs.getString(KEY_AUDIO_FX_PRESETS, null) ?: return emptyMap()
+        val saved = runCatching { com.google.gson.JsonParser.parseString(json) }.getOrNull()
+            ?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyMap()
+        val presets = LinkedHashMap<String, AudioFxPreset>()
+        for ((rawName, element) in saved.entrySet()) {
+            val name = rawName.trim().take(AudioFxPreset.MAX_NAME_LENGTH)
+            if (name.isEmpty() || presets.keys.any { it.equals(name, ignoreCase = true) }) continue
+            decodeAudioFxPreset(element)?.let { presets[name] = it }
+        }
+        return presets
+    }
+
+    fun saveAudioFxPresets(presets: Map<String, AudioFxPreset>) {
+        prefs.edit { putString(KEY_AUDIO_FX_PRESETS, gson.toJson(presets)) }
+    }
+
+    internal fun getAudioFxPresetActivation(): AudioFxPresetActivation? {
+        val json = prefs.getString(KEY_AUDIO_FX_PRESET_ACTIVATION, null) ?: return null
+        val saved = runCatching { com.google.gson.JsonParser.parseString(json) }.getOrNull()
+            ?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val name = saved.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() } ?: return null
+        val previous = decodeAudioFxPreset(saved.get("previous")) ?: return null
+        return AudioFxPresetActivation(name, previous)
+    }
+
+    /**
+     * Reads a preset whatever version of the app wrote it. Gson fills a missing field with null or zero
+     * rather than its Kotlin default, so a preset saved before an effect existed came back with holes in
+     * it; each part is laid over a default instance instead, and numbers that cannot be right fall back.
+     */
+    private fun decodeAudioFxPreset(element: com.google.gson.JsonElement?): AudioFxPreset? {
+        val saved = element?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val effects = decodeWithDefaults(saved.get("effects"), AudioEffectsState(), AudioEffectsState::class.java) ?: return null
+        val equalizer = decodeWithDefaults(saved.get("equalizer"), EqualizerState(), EqualizerState::class.java) ?: EqualizerState()
+        val gains = List(16) { i ->
+            equalizer.bandGainsDb.getOrNull(i)?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: 0f
+        }
+        val cleanEqualizer = equalizer.copy(
+            bandGainsDb = gains,
+            preampDb = equalizer.preampDb.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: 0f,
+        )
+        val speed = effects.speed.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.5f, 2f) ?: 1f
+        return AudioFxPreset(effects.copy(speed = speed), cleanEqualizer).portable()
+    }
+
+    /** [defaults] with every field [element] holds that still makes a valid object laid on top. */
+    private fun <T : Any> decodeWithDefaults(element: com.google.gson.JsonElement?, defaults: T, type: Class<T>): T? {
+        val saved = element?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        fun valid(value: T?): Boolean = value != null && runCatching { value.hashCode() }.isSuccess
+        val merged = gson.toJsonTree(defaults).asJsonObject
+        saved.entrySet().forEach { (key, value) -> if (!value.isJsonNull) merged.add(key, value) }
+        runCatching { gson.fromJson(merged, type) }.getOrNull()?.takeIf(::valid)?.let { return it }
+        // Something in there does not fit (an unknown enum, a string where a number was): keep the rest.
+        val safe = gson.toJsonTree(defaults).asJsonObject
+        for ((key, value) in saved.entrySet()) {
+            if (value.isJsonNull) continue
+            val attempt = safe.deepCopy().apply { add(key, value) }
+            if (valid(runCatching { gson.fromJson(attempt, type) }.getOrNull())) safe.add(key, value)
+        }
+        return runCatching { gson.fromJson(safe, type) }.getOrNull()?.takeIf(::valid)
+    }
+
+    internal fun saveAudioFxPresetActivation(activation: AudioFxPresetActivation?) {
+        prefs.edit { putString(KEY_AUDIO_FX_PRESET_ACTIVATION, activation?.let(gson::toJson)) }
+    }
+
     fun getEqualizerState(): EqualizerState {
         val json = prefs.getString(KEY_EQUALIZER_STATE, null) ?: return EqualizerState()
         return try {
@@ -2574,14 +2850,16 @@ class PlayerPreferences(context: Context) {
     }
 
     fun getPinnedAudioFx(): List<String> {
-        val json = prefs.getString(KEY_PINNED_AUDIO_FX, null) ?: return DEFAULT_PINNED_AUDIO_FX
-        return try {
-            val type = object : TypeToken<List<String>>() {}.type
-            val list: List<String>? = gson.fromJson(json, type)
-            if (list.isNullOrEmpty()) DEFAULT_PINNED_AUDIO_FX else list
-        } catch (_: Exception) {
-            DEFAULT_PINNED_AUDIO_FX
-        }
+        val stored = prefs.getString(KEY_PINNED_AUDIO_FX, null)
+        val json = stored ?: prefs.getString(KEY_LEGACY_PINNED_AUDIO_FX, null)
+        val pinned = json?.let { raw ->
+            runCatching {
+                val type = object : TypeToken<List<String?>>() {}.type
+                gson.fromJson<List<String?>>(raw, type)?.filterNotNull()?.distinct()
+            }.getOrNull()
+        } ?: DEFAULT_PINNED_AUDIO_FX
+        // Saved presets have a row of their own now; the grid holds effects only.
+        return pinned.filterNot(AudioFxPreset::isTileId)
     }
 
     fun setPinnedAudioFx(fxIds: List<String>) {
@@ -2751,6 +3029,16 @@ class PlayerPreferences(context: Context) {
         }
     }
 
+    fun getLastActiveTrackRemovalMethod(): TrackRemovalMethod {
+        val raw = prefs.getString(KEY_LAST_ACTIVE_TRACK_REMOVAL_METHOD, TrackRemovalMethod.SWIPE_AND_MENU.name)
+        return try {
+            val parsed = TrackRemovalMethod.valueOf(raw ?: TrackRemovalMethod.SWIPE_AND_MENU.name)
+            if (parsed == TrackRemovalMethod.DISABLED) TrackRemovalMethod.SWIPE_AND_MENU else parsed
+        } catch (_: Exception) {
+            TrackRemovalMethod.SWIPE_AND_MENU
+        }
+    }
+
     fun getTrackRemovalMethodFlow(): kotlinx.coroutines.flow.Flow<TrackRemovalMethod> = kotlinx.coroutines.flow.callbackFlow {
         trySend(getTrackRemovalMethod())
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -2763,7 +3051,25 @@ class PlayerPreferences(context: Context) {
     }
 
     fun setTrackRemovalMethod(method: TrackRemovalMethod) {
-        prefs.edit { putString(KEY_TRACK_REMOVAL_METHOD, method.name) }
+        val current = getTrackRemovalMethod()
+        prefs.edit {
+            if (method != TrackRemovalMethod.DISABLED) {
+                putString(KEY_LAST_ACTIVE_TRACK_REMOVAL_METHOD, method.name)
+            } else if (current != TrackRemovalMethod.DISABLED) {
+                putString(KEY_LAST_ACTIVE_TRACK_REMOVAL_METHOD, current.name)
+            }
+            putString(KEY_TRACK_REMOVAL_METHOD, method.name)
+        }
+    }
+
+    fun setTrackRemovalEnabled(enabled: Boolean) {
+        if (enabled) {
+            if (getTrackRemovalMethod() == TrackRemovalMethod.DISABLED) {
+                setTrackRemovalMethod(getLastActiveTrackRemovalMethod())
+            }
+        } else {
+            setTrackRemovalMethod(TrackRemovalMethod.DISABLED)
+        }
     }
 
     fun setCachedUserId(id: Long) {
@@ -2784,6 +3090,15 @@ class PlayerPreferences(context: Context) {
     fun getCachedUsername(): String? {
         return prefs.getString(KEY_CACHED_USERNAME, null)
     }
+
+    fun setCachedAvatarUrl(avatarUrl: String?) {
+        prefs.edit {
+            if (!avatarUrl.isNullOrBlank()) putString(KEY_CACHED_AVATAR_URL, avatarUrl)
+            else remove(KEY_CACHED_AVATAR_URL)
+        }
+    }
+
+    fun getCachedAvatarUrl(): String? = prefs.getString(KEY_CACHED_AVATAR_URL, null)
 
     // Audio Provider Order
     fun getAudioProviderOrder(): List<com.alananasss.kittytune.audio.providers.AudioProviderOrderItem> {

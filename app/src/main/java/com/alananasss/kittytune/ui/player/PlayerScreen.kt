@@ -62,6 +62,8 @@ import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
@@ -99,6 +101,7 @@ import com.alananasss.kittytune.ui.player.slider.SquigglySlider
 import com.alananasss.kittytune.ui.player.slider.rememberMixTransition
 import com.alananasss.kittytune.ui.player.slider.mixGlow
 import com.alananasss.kittytune.domain.Comment
+import com.alananasss.kittytune.data.spotify.spotifyCatalogTrackId
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.domain.User
 import com.alananasss.kittytune.domain.getHighResAvatarUrl
@@ -189,6 +192,22 @@ fun PremiumMarqueeText(
     delayMillis: Int = 2000,
     velocity: Dp = 30.dp,
     spacing: Dp = 48.dp
+) = PremiumMarqueeText(
+    AnnotatedString(text), modifier, style, color, textAlign, edgeGradientWidth,
+    delayMillis, velocity, spacing
+)
+
+@Composable
+internal fun PremiumMarqueeText(
+    text: AnnotatedString,
+    modifier: Modifier = Modifier,
+    style: TextStyle = LocalTextStyle.current,
+    color: Color = Color.Unspecified,
+    textAlign: TextAlign? = null,
+    edgeGradientWidth: Dp = 16.dp,
+    delayMillis: Int = 2000,
+    velocity: Dp = 30.dp,
+    spacing: Dp = 48.dp
 ) {
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
@@ -199,7 +218,7 @@ fun PremiumMarqueeText(
         val infiniteConstraints = constraints.copy(maxWidth = Constraints.Infinity)
         val placeable = subcompose("text_measure") {
             Text(
-                text = text,
+                text = text.text,
                 style = style,
                 color = color,
                 maxLines = 1,
@@ -235,7 +254,7 @@ fun PremiumMarqueeText(
                 val cycleDistance = textWidth + spacingPx
                 val duration = ((cycleDistance / velocity.toPx()) * 1000).toInt()
 
-                LaunchedEffect(text, containerWidth, textWidth, isRtl) {
+                LaunchedEffect(text.text, containerWidth, textWidth, isRtl) {
                     offsetX.snapTo(0f)
                     startGradientAlpha.snapTo(0f)
 
@@ -1334,7 +1353,8 @@ fun NewPlayerScreen(
                     val progressHeight = if (isWaveform) 176.dp else 44.dp
                     val controlsHeight = 126.dp
                     val fixedSpacersHeight = 8.dp + 14.dp
-                    val minFlexibleSpacers = 4.dp + 8.dp + 16.dp // top + middle + bottom = 28.dp
+                    val minDetailsToProgressGap = 8.dp
+                    val minFlexibleSpacers = 4.dp + minDetailsToProgressGap + 16.dp
 
                     val totalRequiredExceptCover = headerHeight + lyricsAboveTitleHeight +
                         titleArtistHeight + progressHeight + controlsHeight +
@@ -1343,6 +1363,8 @@ fun NewPlayerScreen(
                     val maxArtworkWidth = (totalWidth - 48.dp).coerceAtLeast(0.dp)
                     val maxArtworkHeight = (totalHeight - totalRequiredExceptCover).coerceAtLeast(160.dp)
                     val artworkSize = minOf(maxArtworkWidth, maxArtworkHeight)
+                    val spareHeight = (totalHeight - totalRequiredExceptCover - artworkSize).coerceAtLeast(0.dp)
+                    val detailsToProgressGap = minDetailsToProgressGap + (spareHeight / 4).coerceAtMost(16.dp)
                     val horizontalCoverPadding = ((totalWidth - artworkSize) / 2).coerceAtLeast(24.dp)
 
                     Column(
@@ -1575,17 +1597,13 @@ fun NewPlayerScreen(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     modifier = Modifier
                                                         .weight(1f, fill = false)
-                                                        .hapticClickable {
-                                                            viewModel.navigateToTrackArtist(track)
-                                                        }
                                                 ) {
-                                                    PremiumMarqueeText(
-                                                        text = track.displayArtist.ifBlank {
-                                                            stringResource(R.string.unknown_artist)
-                                                        },
+                                                    TrackArtistText(
+                                                        track = track,
+                                                        viewModel = viewModel,
+                                                        marquee = true,
                                                         style = MaterialTheme.typography.titleMedium,
                                                         color = subContentColor,
-                                                        edgeGradientWidth = 16.dp,
                                                         modifier = Modifier.weight(1f, fill = false)
                                                     )
 
@@ -1725,7 +1743,7 @@ fun NewPlayerScreen(
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.height(detailsToProgressGap))
 
                     // Memoised + observed: a synchronous SharedPreferences read on every
                     // recomposition of this scope is pure overhead for a debug toggle.
@@ -1742,7 +1760,7 @@ fun NewPlayerScreen(
                     }
                     if (automixDebugOverlayEnabled) {
                         com.alananasss.kittytune.ui.player.automix.AutomixDebugOverlay(
-                            currentPositionMs = viewModel.uiCurrentPosition
+                            currentPosition = { viewModel.uiCurrentPosition }
                         )
                     }
 
@@ -1866,6 +1884,7 @@ fun PlayerHeader(
             IconButton(onClick = onClose) {
                 Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.btn_close), tint = contentColor)
             }
+            com.alananasss.kittytune.ui.together.TogetherReactionButton(tint = contentColor)
         }
 
         Column(
@@ -1895,6 +1914,7 @@ fun PlayerHeader(
                     modifier = Modifier.hapticClickable { viewModel.navigateToContext() }
                 )
             }
+            com.alananasss.kittytune.ui.together.TogetherSyncBadge(Modifier.padding(top = 3.dp))
         }
 
         IconButton(onClick = hapticAction(HapticKind.UI) { viewModel.uiCurrentTrack?.let { viewModel.showTrackOptions(it, fromPlayer = true) } }) {
@@ -2378,16 +2398,33 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
         )
     }
 
-    val isDownloadedContext = viewModel.currentContext?.navigationId == "downloads"
-            || viewModel.currentContext?.navigationId?.startsWith("downloaded_section:") == true
-            || viewModel.currentContext?.navigationId == "local_files"
-            || viewModel.menuContextPlaylistId == -2L
-
-    val isOffline = !com.alananasss.kittytune.utils.NetworkUtils.isInternetAvailable(context)
-    val isOfflineMode = isLocalFile || isDownloadedContext || isOffline
+    var showOfflineDialog by remember(track.id) { mutableStateOf(false) }
+    fun withInternet(action: () -> Unit) {
+        if (com.alananasss.kittytune.utils.NetworkUtils.hasValidatedInternet(context)) {
+            action()
+        } else {
+            showOfflineDialog = true
+        }
+    }
+    if (showOfflineDialog) {
+        AlertDialog(
+            onDismissRequest = { showOfflineDialog = false },
+            title = { Text(stringResource(R.string.home_offline_title)) },
+            confirmButton = {
+                TextButton(onClick = { showOfflineDialog = false }) {
+                    Text(stringResource(R.string.btn_ok))
+                }
+            }
+        )
+    }
+    val menuPrefs = remember { com.alananasss.kittytune.data.local.PlayerPreferences(context) }
+    val trackRemovalMethod by menuPrefs.getTrackRemovalMethodFlow().collectAsState(initial = menuPrefs.getTrackRemovalMethod())
+    val queueIndex = viewModel.menuContextQueueIndex
+    val selectedDevice by com.alananasss.kittytune.data.sync.ConnectManager.selectedDevice.collectAsState()
+    val isLocalQueueItem = queueIndex != null && selectedDevice == null
 
     val gridItems = mutableListOf<DockOptionItem>().apply {
-        if (!isLocalFile && !viewModel.isMenuContextFromPlayer) {
+        if (!isLocalFile && (!viewModel.isMenuContextFromPlayer || queueIndex != null)) {
             add(
                 DockOptionItem(
                     if (isTrackLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
@@ -2412,13 +2449,19 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     id = "repeat"
                 ) { viewModel.toggleRepeatMode() })
         }
-        if (!viewModel.isMenuContextFromPlayer) {
+        if (!viewModel.isMenuContextFromPlayer ||
+            (isLocalQueueItem && queueIndex != viewModel.uiCurrentQueueIndex)
+        ) {
             add(
                 DockOptionItem(
                     Icons.AutoMirrored.Rounded.PlaylistPlay,
                     stringResource(R.string.menu_play_next),
                     id = "play_next"
-                ) { viewModel.insertNext(listOf(track)); viewModel.showMenuSheet = false })
+                ) {
+                    viewModel.playMenuTrackNext()
+                })
+        }
+        if (!viewModel.isMenuContextFromPlayer) {
             add(
                 DockOptionItem(
                     Icons.AutoMirrored.Rounded.QueueMusic,
@@ -2426,33 +2469,47 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     id = "add_queue"
                 ) { viewModel.addToQueue(listOf(track)); viewModel.showMenuSheet = false })
         }
-        if (!isOfflineMode && track.source != "youtube" && !isSpotify) {
+        val togetherCode by com.alananasss.kittytune.data.together.Together.active.collectAsState()
+        togetherCode?.let { code ->
+            val shared = com.alananasss.kittytune.data.together.SharedTrack.of(track)
+            if (!shared.isLocalOnly) {
+                add(
+                    DockOptionItem(
+                        Icons.Rounded.Groups,
+                        stringResource(R.string.together_propose_session),
+                        id = "together_next",
+                    ) {
+                        com.alananasss.kittytune.data.together.Together.playNext(shared, code)
+                        viewModel.showMenuSheet = false
+                    },
+                )
+            }
+        }
+        if (!isLocalFile && track.source != "youtube" && !isSpotify) {
             add(
                 DockOptionItem(
                     Icons.AutoMirrored.Rounded.Comment,
                     stringResource(R.string.menu_comments),
                     id = "comments"
-                ) { viewModel.openComments(track) })
+                ) { withInternet { viewModel.openComments(track) } })
         }
-        if (!isOfflineMode && track.source != "youtube" && !isSpotify) {
+        if (!isLocalFile && track.source != "youtube" && !isSpotify) {
             if (isReposted) {
                 add(
                     DockOptionItem(
                         Icons.Rounded.Repeat,
                         stringResource(R.string.menu_reposted),
                         id = "repost"
-                    ) { showDeleteRepostConfirm = true })
+                    ) { withInternet { showDeleteRepostConfirm = true } })
             } else {
                 add(DockOptionItem(Icons.Rounded.Repeat, stringResource(R.string.menu_repost), id = "repost") {
-                    showRepostDialog = true
+                    withInternet { showRepostDialog = true }
                 })
             }
         }
-        if (!isOfflineMode && track.source != "youtube") {
+        if (track.source != "youtube") {
             add(DockOptionItem(Icons.Rounded.Info, stringResource(R.string.menu_details), id = "details") {
-                viewModel.openTrackDetails(
-                    track
-                )
+                viewModel.openTrackDetails(track) { showOfflineDialog = true }
             })
         }
         val currentUserId = viewModel.currentUserId
@@ -2460,14 +2517,14 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                 track.user?.id == currentUserId ||
                         track.user?.urn?.endsWith(":$currentUserId") == true
                 )
-        if (isOwnTrack && !isOfflineMode) {
+        if (isOwnTrack) {
             add(
                 DockOptionItem(
                     Icons.Rounded.Edit,
                     stringResource(R.string.menu_edit_track),
                     id = "edit_track"
                 ) {
-                    viewModel.navigateToEditTrack(track)
+                    withInternet { viewModel.navigateToEditTrack(track) }
                 }
             )
         }
@@ -2492,41 +2549,44 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
         })
 
         val albumId = track.publisherMetadata?.albumId ?: track.publisherMetadata?.releaseTitle
-        if (!isOfflineMode && !albumId.isNullOrBlank() && (isSpotify || albumId.length == 22)) {
+        if (!isLocalFile && !albumId.isNullOrBlank() && (isSpotify || albumId.length == 22)) {
             add(
                 DockOptionItem(
                     Icons.Rounded.Album,
                     stringResource(R.string.menu_go_album),
                     id = "go_album"
                 ) {
-                    viewModel.showMenuSheet = false
-                    viewModel.navigateToAlbum(albumId)
+                    withInternet {
+                        viewModel.showMenuSheet = false
+                        viewModel.navigateToAlbum(albumId)
+                    }
                 }
             )
         }
 
-        if (!isOfflineMode && track.source != "youtube") {
+        if (!isLocalFile && track.source != "youtube") {
             add(
                 DockOptionItem(
                     Icons.Default.Person,
                     stringResource(R.string.menu_go_artist),
                     id = "go_artist"
                 ) {
-                    viewModel.showMenuSheet = false
-                    viewModel.navigateToTrackArtist(track)
+                    withInternet { viewModel.navigateToTrackArtist(track) }
                 }
             )
         }
-        if (!isOfflineMode && RadioEligibility.canStartRadio(track)) {
+        if (!isLocalFile && RadioEligibility.canStartRadio(track)) {
             add(DockOptionItem(Icons.Rounded.Radio, stringResource(R.string.menu_track_radio), id = "track_radio") {
-                if (RadioEligibility.radioKind(track) == RadioEligibility.Kind.YOUTUBE) {
-                    viewModel.startYoutubeRadio(track)
-                } else {
-                    viewModel.startRadioFromTrack(track)
+                withInternet {
+                    if (RadioEligibility.radioKind(track) == RadioEligibility.Kind.YOUTUBE) {
+                        viewModel.startYoutubeRadio(track)
+                    } else {
+                        viewModel.startRadioFromTrack(track)
+                    }
                 }
             })
         }
-        if (!isOfflineMode) {
+        if (!isLocalFile) {
             add(
                 DockOptionItem(
                     Icons.Outlined.Share,
@@ -2540,7 +2600,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     id = "share_card"
                 ) { viewModel.openShareCard(track) })
         }
-        if (viewModel.menuContextPlaylistId != null) {
+        if (viewModel.menuContextPlaylistId != null && trackRemovalMethod.isRemovalAllowed) {
             add(
                 DockOptionItem(
                     Icons.Outlined.Delete,
@@ -2665,7 +2725,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     } else if (isDownloading) {
                         DownloadManager.cancelDownload(trackId)
                     } else {
-                        viewModel.downloadTrack(track)
+                        withInternet { viewModel.downloadTrack(track) }
                     }
                 }
             )
@@ -2681,9 +2741,18 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                 viewModel.showConnectSheet = true
             }
         )
+        add(
+            DockOptionItem(
+                if (togetherCode != null) Icons.Rounded.Podcasts else Icons.Rounded.Groups,
+                stringResource(if (togetherCode != null) R.string.together_live_title else R.string.together_listen),
+                id = "listen_together"
+            ) {
+                viewModel.showMenuSheet = false
+                viewModel.showLiveListenSheet = true
+            }
+        )
     }
 
-    val menuPrefs = remember { com.alananasss.kittytune.data.local.PlayerPreferences(context) }
     val hiddenMenuTiles = remember(viewModel.showMenuSheet) { menuPrefs.getHiddenMenuTiles(com.alananasss.kittytune.data.local.PlayerPreferences.MENU_TRACK) }
     val menuOrder = remember(viewModel.showMenuSheet) { menuPrefs.getMenuTileOrder(com.alananasss.kittytune.data.local.PlayerPreferences.MENU_TRACK) }
     val arrangedGridItems = remember(gridItems, hiddenMenuTiles, menuOrder) {
@@ -2695,6 +2764,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
         verticalArrangement = Arrangement.spacedBy(24.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).padding(bottom = 24.dp)
+            .testTag("track-options-grid")
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
@@ -2741,8 +2811,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     SocialProofBanner(
                         likers = viewModel.socialLikers,
                         onUserClick = { u ->
-                            viewModel.showMenuSheet = false
-                            viewModel.navigateToArtist(u.id)
+                            withInternet { viewModel.navigateToArtist(u.id) }
                         },
                         modifier = Modifier.padding(horizontal = 8.dp)
                     )
@@ -5220,6 +5289,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
     var showBassBoostDialog by remember { mutableStateOf(false) }
     var showEarrapeDialog by remember { mutableStateOf(false) }
     var showEarrapeWarning by remember { mutableStateOf(false) }
+    var presetAwaitingWarning by remember { mutableStateOf<String?>(null) }
     var showEightDDialog by remember { mutableStateOf(false) }
     var showMuffledDialog by remember { mutableStateOf(false) }
     var showReverbDialog by remember { mutableStateOf(false) }
@@ -5251,6 +5321,9 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
     var showAsmrVocalDialog by remember { mutableStateOf(false) }
     var showNightDriveDialog by remember { mutableStateOf(false) }
     var showStudioEditSheet by remember { mutableStateOf(false) }
+    var explorerFilter by remember { mutableStateOf(AudioFxFilter.ALL) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
 
     val allEffects = getAudioFxDefinitions(
         onOpenEqualizerSheet = {
@@ -5293,12 +5366,12 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
         onShowEarrapeWarning = { showEarrapeWarning = true }
     )
 
-    val pinnedTiles = remember(viewModel.pinnedAudioFx, allEffects) {
-        viewModel.pinnedAudioFx.mapNotNull { id -> allEffects.find { it.id == id } }
+    // Saved presets have their own row above; the grid and the full list hold effects.
+    val availableEffects = allEffects
+    val pinnedTiles = remember(viewModel.pinnedAudioFx, availableEffects) {
+        viewModel.pinnedAudioFx.mapNotNull { id -> availableEffects.find { it.id == id } }
     }
-    val pages = remember(pinnedTiles) {
-        if (pinnedTiles.isEmpty()) emptyList() else pinnedTiles.chunked(6)
-    }
+    val pages = remember(pinnedTiles) { pinnedTiles.chunked(6) }
     val pagerState = rememberPagerState(pageCount = { max(1, pages.size) })
     val activeCount = remember(viewModel.effectsState, allEffects) {
         allEffects.count { it.isActive(viewModel.effectsState) }
@@ -5410,7 +5483,18 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
             modifier = Modifier.fillMaxWidth()
         )
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(20.dp))
+        AudioFxPresetsSection(
+            viewModel = viewModel,
+            onNeedsEarrapeWarning = { name ->
+                presetAwaitingWarning = name
+                showEarrapeWarning = true
+            },
+            showSaveDialog = showSavePresetDialog,
+            onDismissSaveDialog = { showSavePresetDialog = false },
+        )
+        // With nothing saved the section would only hold a hint; the Save button at the bottom is enough.
+        if (viewModel.audioFxPresets.isNotEmpty()) Spacer(Modifier.height(20.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -5426,20 +5510,29 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (activeCount > 0) {
-                        Spacer(Modifier.width(8.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer
-                        ) {
-                            Text(
-                                stringResource(R.string.fx_active_count, activeCount),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+                    val badgeAlpha by animateFloatAsState(
+                        targetValue = if (activeCount > 0) 1f else 0f,
+                        label = "badgeAlpha"
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = hapticAction(HapticKind.UI) {
+                            if (activeCount > 0) {
+                                explorerFilter = AudioFxFilter.ACTIVE
+                                showStudioEditSheet = true
+                            }
+                        },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.alpha(badgeAlpha)
+                    ) {
+                        Text(
+                            if (activeCount > 0) stringResource(R.string.fx_active_count, activeCount) else stringResource(R.string.fx_active_count, 0),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
                     }
                 }
                 Spacer(Modifier.height(2.dp))
@@ -5449,21 +5542,25 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                 )
             }
-            if (activeCount > 0) {
-                IconButton(
-                    onClick = hapticAction(HapticKind.UI) { viewModel.resetAllEffects() },
-                    shapes = IconButtonDefaults.shapes(),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.RestartAlt,
-                        contentDescription = stringResource(R.string.btn_reset),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+            val resetAlpha by animateFloatAsState(
+                targetValue = if (activeCount > 0) 1f else 0f,
+                label = "resetAlpha"
+            )
+            IconButton(
+                onClick = hapticAction(HapticKind.UI) { viewModel.resetAllEffects() },
+                shapes = IconButtonDefaults.shapes(),
+                enabled = activeCount > 0,
+                modifier = Modifier.size(36.dp).alpha(resetAlpha)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RestartAlt,
+                    contentDescription = stringResource(R.string.btn_reset),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
+
         if (pages.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -5510,6 +5607,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(pagerHeight)
+                    .testTag("audio-fx-grid")
             ) { pageIndex ->
                 val pageItems = pages.getOrElse(pageIndex) { emptyList() }
                 val pageOffset = abs((pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction)
@@ -5532,16 +5630,19 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             rowItems.forEach { fx ->
-                                FxTile(
-                                    label = stringResource(fx.titleRes),
-                                    icon = fx.icon,
-                                    isActive = fx.isActive(viewModel.effectsState),
-                                    onClick = hapticAction(HapticKind.UI) { fx.onToggle(viewModel) { showEarrapeWarning = true } },
-                                    onLongClick = fx.onOpenDialog,
-                                    modifier = if (rowItems.size == 1) Modifier.fillMaxWidth() else Modifier.weight(1f),
-                                    activeColor = fx.activeColor(),
-                                    activeContentColor = fx.activeContentColor()
-                                )
+                                key(fx.id) {
+                                    val isActive = fx.isActive(viewModel.effectsState)
+                                    FxTile(
+                                        label = fx.title(),
+                                        icon = fx.icon,
+                                        isActive = isActive,
+                                        onClick = { fx.onToggle(viewModel) { showEarrapeWarning = true } },
+                                        onLongClick = fx.onOpenDialog,
+                                        modifier = if (rowItems.size == 1) Modifier.fillMaxWidth() else Modifier.weight(1f),
+                                        activeColor = if (fx.id == "earrape") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                                        activeContentColor = if (fx.id == "earrape") MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
                             }
                         }
                     }
@@ -5581,55 +5682,22 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
         }
 
         Spacer(Modifier.height(14.dp))
-        OutlinedButton(
-            onClick = hapticAction(HapticKind.UI) { showStudioEditSheet = true },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f)
-            ),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.DashboardCustomize,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = stringResource(R.string.btn_explore_all_effects),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(26.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "${pinnedTiles.size}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
-            }
-        }
+        AudioFxExportCard(viewModel, allEffects, onOpen = { showExportSheet = true })
+        Spacer(Modifier.height(10.dp))
+        AudioFxActionsRow(
+            onSave = { showSavePresetDialog = true },
+            onExplore = {
+                explorerFilter = AudioFxFilter.ALL
+                showStudioEditSheet = true
+            },
+        )
 
         Spacer(Modifier.height(32.dp))
+        }
+
+        AudioFxExportNotifier()
+        if (showExportSheet) {
+            AudioFxExportSheet(viewModel, allEffects, onDismiss = { showExportSheet = false })
         }
 
         if (showRainVolumeDialog) {
@@ -5854,6 +5922,10 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
             )
         }
         if (showEarrapeWarning) {
+            val dismissWarning = {
+                showEarrapeWarning = false
+                presetAwaitingWarning = null
+            }
             var countdown by remember { mutableStateOf(5) }
             LaunchedEffect(Unit) {
                 while (countdown > 0) {
@@ -5862,15 +5934,16 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                 }
             }
             AlertDialog(
-                onDismissRequest = { showEarrapeWarning = false },
+                onDismissRequest = dismissWarning,
                 title = { Text(stringResource(R.string.warning_title)) },
                 text = { Text(stringResource(R.string.earrape_warning)) },
                 confirmButton = {
                     TextButton(
                         onClick = hapticAction(HapticKind.UI) {
                             viewModel.setHasSeenEarrapeWarning(true)
-                            viewModel.toggleEarrape()
-                            showEarrapeWarning = false
+                            val presetName = presetAwaitingWarning
+                            if (presetName == null) viewModel.toggleEarrape() else viewModel.toggleAudioFxPreset(presetName)
+                            dismissWarning()
                         },
                         enabled = countdown == 0
                     ) {
@@ -5882,9 +5955,9 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = hapticAction(HapticKind.UI) {
-                        showEarrapeWarning = false
-                    }) { Text(stringResource(R.string.btn_cancel)) }
+                    TextButton(onClick = hapticAction(HapticKind.UI, dismissWarning)) {
+                        Text(stringResource(R.string.btn_cancel))
+                    }
                 }
             )
         }
@@ -8517,48 +8590,12 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ) {
-                AudioFxStudioSheet(
+                AudioFxExplorer(
                     viewModel = viewModel,
-                    allEffects = allEffects,
-                    onOpenEqualizerSheet = {
-                        showStudioEditSheet = false
-                        viewModel.showEqualizerScreen = true
-                    },
-                    onOpenBassBoostDialog = { showBassBoostDialog = true },
-                    onOpenEarrapeDialog = { showEarrapeDialog = true },
-                    onOpenEightDDialog = { showEightDDialog = true },
-                    onOpenMuffledDialog = { showMuffledDialog = true },
-                    onOpenReverbDialog = { showReverbDialog = true },
-                    onOpenRainDialog = { showRainVolumeDialog = true },
-                    onOpenNormalizationDialog = { showNormalizationDialog = true },
-                    onOpenVintageMp3Dialog = { showVintageMp3Dialog = true },
-                    onOpenVocalRemoverDialog = { showVocalRemoverDialog = true },
-                    onOpenVocalBoostDialog = { showVocalBoostDialog = true },
-                    onOpenFlangerDialog = { showFlangerDialog = true },
-                    onOpenPartyNextDoorDialog = { showPartyNextDoorDialog = true },
-                    onOpenSuperWideDialog = { showSuperWideDialog = true },
-                    onOpenVinylLoFiDialog = { showVinylLoFiDialog = true },
-                    onOpenPhaserDialog = { showPhaserDialog = true },
-                    onOpenMegaphoneDialog = { showMegaphoneDialog = true },
-                    onOpenRobotVocoderDialog = { showRobotVocoderDialog = true },
-                    onOpenChorusDialog = { showChorusDialog = true },
-                    onOpenUnderwaterDialog = { showUnderwaterDialog = true },
-                    onOpenTranceGateDialog = { showTranceGateDialog = true },
-                    onOpenPingPongDelayDialog = { showPingPongDelayDialog = true },
-                    onOpenChiptuneDialog = { showChiptuneDialog = true },
-                    onOpenShimmerReverbDialog = { showShimmerReverbDialog = true },
-                    onOpenRotarySpeakerDialog = { showRotarySpeakerDialog = true },
-                    onOpenTapeSaturationDialog = { showTapeSaturationDialog = true },
-                    onOpenSubOctaverDialog = { showSubOctaverDialog = true },
-                    onOpenEmptyMallDialog = { showEmptyMallDialog = true },
-                    onOpenGramophoneDialog = { showGramophoneDialog = true },
-                    onOpenReverseEchoDialog = { showReverseEchoDialog = true },
-                    onOpenStadiumDialog = { showStadiumDialog = true },
-                    onOpenWalkmanDialog = { showWalkmanDialog = true },
-                    onOpenAsmrVocalDialog = { showAsmrVocalDialog = true },
-                    onOpenNightDriveDialog = { showNightDriveDialog = true },
-                    onShowEarrapeWarning = { showEarrapeWarning = true },
-                    onDismiss = { showStudioEditSheet = false }
+                    effects = allEffects,
+                    initialFilter = explorerFilter,
+                    onToggle = { fx -> fx.onToggle(viewModel) { showEarrapeWarning = true } },
+                    onDismiss = { showStudioEditSheet = false },
                 )
                 Spacer(Modifier.height(32.dp))
             }
@@ -8575,8 +8612,8 @@ fun FxTile(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    activeColor: Color = MaterialTheme.colorScheme.primary,
-    activeContentColor: Color = MaterialTheme.colorScheme.onPrimary
+    activeColor: Color = MaterialTheme.colorScheme.secondaryContainer,
+    activeContentColor: Color = MaterialTheme.colorScheme.onSecondaryContainer
 ) {
     val containerColor by animateColorAsState(
         targetValue = if (isActive) activeColor else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -8624,7 +8661,15 @@ fun FxTile(
             if (!longPressConsumed) onClick()
             longPressConsumed = false
         },
-        modifier = modifier.height(84.dp),
+        modifier = modifier.height(84.dp).semantics {
+            selected = isActive
+            if (onLongClick != null) {
+                this.onLongClick {
+                    onLongClick()
+                    true
+                }
+            }
+        },
         shapes = ButtonDefaults.shapes(),
         interactionSource = interactionSource,
         colors = ButtonDefaults.filledTonalButtonColors(
@@ -8668,9 +8713,13 @@ data class AudioFxDefinition(
     val isActive: (AudioEffectsState) -> Boolean,
     val onToggle: (PlayerViewModel, onEarrapeWarning: () -> Unit) -> Unit,
     val onOpenDialog: (() -> Unit)? = null,
-    val activeColor: @Composable () -> Color = { MaterialTheme.colorScheme.primary },
-    val activeContentColor: @Composable () -> Color = { MaterialTheme.colorScheme.onPrimary }
+    val activeColor: @Composable () -> Color = { if (id == "earrape") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer },
+    val activeContentColor: @Composable () -> Color = { if (id == "earrape") MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer },
+    val presetName: String? = null,
 )
+
+@Composable
+private fun AudioFxDefinition.title(): String = presetName ?: stringResource(titleRes)
 
 @Composable
 fun getAudioFxDefinitions(
@@ -9102,191 +9151,6 @@ fun getAudioFxDefinitions(
     )
 )
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-fun AudioFxStudioSheet(
-    viewModel: PlayerViewModel,
-    allEffects: List<AudioFxDefinition>,
-    onOpenEqualizerSheet: () -> Unit = {},
-    onOpenBassBoostDialog: () -> Unit,
-    onOpenEarrapeDialog: () -> Unit,
-    onOpenEightDDialog: () -> Unit,
-    onOpenMuffledDialog: () -> Unit,
-    onOpenReverbDialog: () -> Unit,
-    onOpenRainDialog: () -> Unit,
-    onOpenNormalizationDialog: () -> Unit,
-    onOpenVintageMp3Dialog: () -> Unit,
-    onOpenVocalRemoverDialog: () -> Unit,
-    onOpenVocalBoostDialog: () -> Unit,
-    onOpenFlangerDialog: () -> Unit,
-    onOpenPartyNextDoorDialog: () -> Unit,
-    onOpenSuperWideDialog: () -> Unit,
-    onOpenVinylLoFiDialog: () -> Unit,
-    onOpenPhaserDialog: () -> Unit,
-    onOpenMegaphoneDialog: () -> Unit,
-    onOpenRobotVocoderDialog: () -> Unit,
-    onOpenChorusDialog: () -> Unit,
-    onOpenUnderwaterDialog: () -> Unit,
-    onOpenTranceGateDialog: () -> Unit,
-    onOpenPingPongDelayDialog: () -> Unit,
-    onOpenChiptuneDialog: () -> Unit,
-    onOpenShimmerReverbDialog: () -> Unit,
-    onOpenRotarySpeakerDialog: () -> Unit,
-    onOpenTapeSaturationDialog: () -> Unit,
-    onOpenSubOctaverDialog: () -> Unit,
-    onOpenEmptyMallDialog: () -> Unit,
-    onOpenGramophoneDialog: () -> Unit,
-    onOpenReverseEchoDialog: () -> Unit,
-    onOpenStadiumDialog: () -> Unit,
-    onOpenWalkmanDialog: () -> Unit,
-    onOpenAsmrVocalDialog: () -> Unit,
-    onOpenNightDriveDialog: () -> Unit,
-    onShowEarrapeWarning: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val view = LocalView.current
-
-    var isDraggingTile by remember { mutableStateOf(false) }
-    val scrollState = rememberScrollState()
-
-    val categories = remember(allEffects) {
-        listOf(
-            Triple(
-                R.string.category_power_eq,
-                Icons.Rounded.Bolt,
-                allEffects.filter { it.categoryRes == R.string.category_power_eq }),
-            Triple(
-                R.string.category_spatial,
-                Icons.Rounded.SurroundSound,
-                allEffects.filter { it.categoryRes == R.string.category_spatial }),
-            Triple(
-                R.string.category_ambience_filters,
-                Icons.Rounded.WaterDrop,
-                allEffects.filter { it.categoryRes == R.string.category_ambience_filters }),
-            Triple(
-                R.string.category_retro_vintage,
-                Icons.Rounded.Radio,
-                allEffects.filter { it.categoryRes == R.string.category_retro_vintage })
-        )
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(scrollState, enabled = !isDraggingTile)
-            .padding(horizontal = 24.dp)
-            .padding(top = 8.dp, bottom = 36.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onDismiss) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
-            }
-
-            Surface(
-                onClick = {
-                    view.performAppHaptic(HapticFeedbackConstants.LONG_PRESS)
-                    viewModel.resetPinnedAudioFx()
-                },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.RestartAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.btn_reset),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            text = stringResource(R.string.edit_tiles_title),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = stringResource(R.string.edit_tiles_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = stringResource(R.string.audio_fx_long_press_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-        )
-
-        Spacer(Modifier.height(20.dp))
-
-        Surface(
-            shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f),
-            border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp)
-            ) {
-                DraggablePinnedTilesGrid(
-                    pinnedList = viewModel.pinnedAudioFx,
-                    allEffects = allEffects,
-                    viewModel = viewModel,
-                    onDragStateChanged = { isDraggingTile = it },
-                    onRemoveFx = { fxId ->
-                        view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
-                        viewModel.togglePinAudioFx(fxId)
-                    }
-                )
-            }
-        }
-
-        Spacer(Modifier.height(28.dp))
-
-        categories.forEach { (catTitleRes, catIcon, fxList) ->
-            if (fxList.isNotEmpty()) {
-                AvailableCategorySection(
-                    categoryTitleRes = catTitleRes,
-                    categoryIcon = catIcon,
-                    effects = fxList,
-                    viewModel = viewModel,
-                    onToggleFx = { fxId ->
-                        view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
-                        viewModel.togglePinAudioFx(fxId)
-                    }
-                )
-            }
-        }
-    }
-}
-
 @Composable
 fun DraggablePinnedTilesGrid(
     pinnedList: List<String>,
@@ -9465,8 +9329,8 @@ fun ActiveQSTile(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeColor = fx.activeColor()
-    val activeContentColor = fx.activeContentColor()
+    val activeColor = if (fx.id == "earrape") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer
+    val activeContentColor = if (fx.id == "earrape") MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
 
     val containerColor by animateColorAsState(
         targetValue = if (isActive) activeColor else MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -9516,7 +9380,7 @@ fun ActiveQSTile(
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = stringResource(fx.titleRes),
+                    text = fx.title(),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -9526,7 +9390,8 @@ fun ActiveQSTile(
 
             IconButton(
                 onClick = onRemove,
-                modifier = Modifier.size(30.dp)
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier.size(30.dp).testTag("audio-fx-remove-${fx.id}")
             ) {
                 Surface(
                     shape = CircleShape,
@@ -9537,147 +9402,10 @@ fun ActiveQSTile(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.Remove,
-                            contentDescription = null,
+                            contentDescription = stringResource(R.string.menu_remove),
                             modifier = Modifier.size(14.dp)
                         )
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AvailableCategorySection(
-    categoryTitleRes: Int,
-    categoryIcon: ImageVector,
-    effects: List<AudioFxDefinition>,
-    viewModel: PlayerViewModel,
-    onToggleFx: (String) -> Unit
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 4.dp, bottom = 12.dp)
-        ) {
-            Icon(
-                imageVector = categoryIcon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = stringResource(categoryTitleRes),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            effects.chunked(2).forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    rowItems.forEach { fx ->
-                        val isPinned = viewModel.isAudioFxPinned(fx.id)
-                        AvailableTile(
-                            fx = fx,
-                            isPinned = isPinned,
-                            onClick = hapticAction(HapticKind.UI) { onToggleFx(fx.id) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (rowItems.size == 1) {
-                        Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun AvailableTile(
-    fx: AudioFxDefinition,
-    isPinned: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val containerColor by animateColorAsState(
-        targetValue = if (isPinned) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surfaceContainerHighest,
-        animationSpec = tween(250),
-        label = "availContainerColor"
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (isPinned) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface,
-        animationSpec = tween(250),
-        label = "availContentColor"
-    )
-
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(22.dp),
-        color = containerColor,
-        contentColor = contentColor,
-        border = BorderStroke(
-            1.dp,
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isPinned) 0.2f else 0.4f)
-        ),
-        modifier = modifier.height(72.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = if (isPinned) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = fx.icon,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = if (isPinned) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = stringResource(fx.titleRes),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Surface(
-                shape = CircleShape,
-                color = if (isPinned) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.primary,
-                contentColor = if (isPinned) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.size(24.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isPinned) Icons.Rounded.Check else Icons.Rounded.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp)
-                    )
                 }
             }
         }
@@ -10975,22 +10703,22 @@ fun DetailsSheetContent(track: Track, onClose: () -> Unit, onOpenComments: () ->
         }
     }
 
-    val isSpotify = track.source == "spotify" || track.user?.urn?.startsWith("spotify") == true
-    var spotifyCredits by remember { mutableStateOf<com.alananasss.kittytune.data.spotify.SpotifyCredits?>(null) }
-    var isLoadingCredits by remember { mutableStateOf(false) }
+    val spotifyId = track.spotifyCatalogTrackId()
+    val isSpotify = track.source == "spotify" || spotifyId != null
+    var spotifyCredits by remember(spotifyId) {
+        mutableStateOf<com.alananasss.kittytune.data.spotify.SpotifyCredits?>(null)
+    }
+    var isLoadingCredits by remember(spotifyId) { mutableStateOf(false) }
 
     val mainArtistLabel = stringResource(R.string.spotify_credits_main_artist)
     val featArtistLabel = stringResource(R.string.spotify_credits_featured_artist)
     val composerLabel = stringResource(R.string.spotify_credits_composer)
     val lyricistLabel = stringResource(R.string.spotify_credits_lyricist)
 
-    LaunchedEffect(track.id, isSpotify) {
-        if (isSpotify) {
+    LaunchedEffect(spotifyId, isLocalMode) {
+        if (spotifyId != null && !isLocalMode) {
             isLoadingCredits = true
-            val cleanId = track.permalink?.takeIf { it.isNotBlank() }
-                ?: track.permalinkUrl?.substringAfterLast("/")?.takeIf { it.isNotBlank() && !it.contains("http") }
-                ?: track.id.toString()
-            spotifyCredits = com.alananasss.kittytune.data.spotify.SpotifyRepository.getCredits(cleanId)
+            spotifyCredits = com.alananasss.kittytune.data.spotify.SpotifyRepository.getCredits(spotifyId)
             isLoadingCredits = false
         }
     }
@@ -11017,12 +10745,11 @@ fun DetailsSheetContent(track: Track, onClose: () -> Unit, onOpenComments: () ->
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.hapticClickable {
-                        onClose()
-                        viewModel.navigateToTrackArtist(track)
-                    }) {
-                        Text(
-                            text = track.displayArtist.ifBlank { stringResource(R.string.unknown_artist) },
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TrackArtistText(
+                            track = track,
+                            viewModel = viewModel,
+                            onNavigate = onClose,
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -11134,20 +10861,26 @@ fun DetailsSheetContent(track: Track, onClose: () -> Unit, onOpenComments: () ->
                     )
                     Spacer(Modifier.height(8.dp))
                 }
-                items(performerArtists) { artist ->
+                items(performerArtists, key = { "performer:${it.id.ifBlank { it.name }}" }) { artist ->
+                    var avatar by remember(artist.id, artist.imageUri) { mutableStateOf(artist.imageUri) }
+                    LaunchedEffect(artist.id, artist.imageUri) {
+                        if (artist.imageUri.isNullOrBlank() && artist.id.isNotBlank()) {
+                            avatar = com.alananasss.kittytune.data.spotify.SpotifyRepository.getArtistAvatar(artist.id)
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .hapticClickable {
+                            .then(if (artist.id.isNotBlank()) Modifier.hapticClickable {
                                 onClose()
                                 viewModel.navigateToSpotifyArtist(artist.id)
-                            }
+                            } else Modifier)
                             .padding(vertical = 8.dp)
                     ) {
                         AsyncImage(
-                            model = artist.imageUri ?: R.drawable.ic_default_user_artwork_placeholder_round,
+                            model = avatar ?: R.drawable.ic_default_user_artwork_placeholder_round,
                             contentDescription = null,
                             modifier = Modifier
                                 .size(44.dp)
@@ -12177,17 +11910,13 @@ fun OldPlayerScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier
                                                 .weight(1f, fill = false)
-                                                .hapticClickable {
-                                                    viewModel.navigateToTrackArtist(track)
-                                                }
                                         ) {
-                                            PremiumMarqueeText(
-                                                text = track.displayArtist.ifBlank {
-                                                    stringResource(R.string.unknown_artist)
-                                                },
+                                            TrackArtistText(
+                                                track = track,
+                                                viewModel = viewModel,
+                                                marquee = true,
                                                 style = MaterialTheme.typography.titleMedium,
                                                 color = subContentColor,
-                                                edgeGradientWidth = 16.dp,
                                                 modifier = Modifier.weight(1f, fill = false)
                                             )
 
@@ -12784,17 +12513,13 @@ fun OldPlayerScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 modifier = Modifier
                                                     .weight(1f, fill = false)
-                                                    .hapticClickable {
-                                                        viewModel.navigateToTrackArtist(track)
-                                                    }
                                             ) {
-                                                PremiumMarqueeText(
-                                                    text = track.displayArtist.ifBlank {
-                                                        stringResource(R.string.unknown_artist)
-                                                    },
+                                                TrackArtistText(
+                                                    track = track,
+                                                    viewModel = viewModel,
+                                                    marquee = true,
                                                     style = MaterialTheme.typography.titleMedium,
                                                     color = subContentColor,
-                                                    edgeGradientWidth = 16.dp,
                                                     modifier = Modifier.weight(1f, fill = false)
                                                 )
 
@@ -12947,7 +12672,7 @@ fun OldPlayerScreen(
                 }
                 if (automixDebugOverlayEnabled) {
                     com.alananasss.kittytune.ui.player.automix.AutomixDebugOverlay(
-                        currentPositionMs = viewModel.uiCurrentPosition
+                        currentPosition = { viewModel.uiCurrentPosition }
                     )
                 }
 
@@ -13685,7 +13410,7 @@ fun PlayerQueueSideContent(viewModel: PlayerViewModel) {
                         Icon(
                             imageVector = Icons.Rounded.GraphicEq,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -14157,15 +13882,15 @@ fun PhoneLandscapePlayerView(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
-                        Text(
-                            text = track.displayArtist.ifBlank { track.user?.username ?: stringResource(R.string.unknown_artist) },
+                        TrackArtistText(
+                            track = track,
+                            viewModel = viewModel,
                             style = MaterialTheme.typography.titleMedium,
                             color = subContentColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .weight(1f, fill = false)
-                                .hapticClickable { viewModel.navigateToTrackArtist(track) }
                         )
                         val aiResult by com.alananasss.kittytune.audio.ai.AiDetectionManager.result.collectAsState()
                         com.alananasss.kittytune.ui.player.ai.AiDetectionBadge(
@@ -14706,17 +14431,15 @@ fun SoundCloudPlayerView(
                     }
                     Surface(
                         shape = RoundedCornerShape(3.dp),
-                        color = Color(0xCC000000),
-                        modifier = Modifier.hapticClickable {
-                            viewModel.navigateToTrackArtist(pageTrack)
-                        }
+                        color = Color(0xCC000000)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
-                            Text(
-                                text = pageTrack.displayArtist.ifBlank { stringResource(R.string.unknown_artist) },
+                            TrackArtistText(
+                                track = pageTrack,
+                                viewModel = viewModel,
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 13.sp

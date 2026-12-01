@@ -43,9 +43,10 @@ A few simple guidelines:
 - MVVM pattern: keep logic in ViewModels and UI in composables
 - Make sure layouts look good on both phones and tablets with `rememberWindowSizeInfo()`
 - Zero telemetry or analytics, keep it private
-- Follow [conventional commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, etc.) for git-cliff changelogs
+- Keep each PR focused on one feature, fix, or refactor and the changes it needs to work. Open separate PRs for independent changes and link any PRs that need to land first.
+- Use descriptive [Conventional Commit](https://www.conventionalcommits.org/) messages such as `feat(feed): add the Following feed` or `fix(player): pause on audio focus loss`. [git-cliff](cliff.toml) uses these messages to generate the changelog.
 
-When opening a PR, just add a short summary of what you did. If you touched the UI, adding a screenshot or recording in the PR description helps a lot!
+When opening a PR, add a short summary of what you did. If you touched the UI, adding a screenshot or recording in the PR description helps a lot!
 
 ---
 
@@ -56,6 +57,13 @@ Translations are managed via **Crowdin**, so no code changes needed:
 1. Go to [KittyTune on Crowdin](https://crowdin.com/project/kittytune)
 2. Pick your language (or ask in discussions to add one)
 3. Translate at your own pace, approved strings get synced automatically
+
+For maintainers reviewing a Crowdin PR, run `git fetch origin l10n_main` and preview
+`python scripts/import_crowdin.py origin/l10n_main` from a checkout based on `main`.
+Add `--apply` to write the proposed updates, then review the diff before committing.
+The import preserves existing translations when the export omits a key or supplies
+the English source. It also skips conflicts with local edits, changed source text
+and broken format arguments.
 
 ---
 
