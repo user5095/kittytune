@@ -256,7 +256,8 @@ fun ClassicMiniPlayerContent(
                     if (com.alananasss.kittytune.ui.theme.LocalPixelTheme.current) {
                         com.alananasss.kittytune.ui.theme.PixelSkipIcon(
                             forward = true,
-                            tint = titleColor
+                            tint = titleColor,
+                            modifier = Modifier.size(20.dp)
                         )
                     } else {
                         Icon(
