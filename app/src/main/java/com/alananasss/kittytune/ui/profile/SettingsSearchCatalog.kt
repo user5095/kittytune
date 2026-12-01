@@ -45,6 +45,8 @@ internal fun rememberSettingsSearchCatalog(
         var pureBlack = prefs.getPureBlack()
         var animatedCovers = prefs.getAnimatedCoversEnabled()
         var animatedCoversFadeUi = prefs.getAnimatedCoversFadeUiEnabled()
+        var feedOfficialOnly = prefs.getFeedOfficialOnlyEnabled()
+        var feedVideoSamples = prefs.getFeedVideoSamplesEnabled()
         var animatedArtistProfiles = prefs.getAnimatedArtistProfilesEnabled()
         var lyricsUnderCover = prefs.getLyricsUnderCoverEnabled()
         var showRemainingTime = prefs.getShowRemainingTime()
@@ -65,6 +67,8 @@ internal fun rememberSettingsSearchCatalog(
         var scHistorySync = prefs.getSoundCloudHistorySyncEnabled()
         var downloadDrm = prefs.getDownloadDrmStreamsEnabled()
         var discordRpc = prefs.getDiscordRpcEnabled()
+        var discordListenAlong = prefs.getDiscordListenAlongEnabled()
+        var discordAutoLive = prefs.getDiscordAutoLiveEnabled()
         var dataSaver = prefs.getDataSaverEnabled()
         var dataSaverLyricsRestrict = prefs.getDataSaverLyricsRestrictEnabled()
         var achievementPopups = prefs.getAchievementPopupsEnabled()
@@ -73,6 +77,7 @@ internal fun rememberSettingsSearchCatalog(
         var rememberSearchFilter = prefs.getRememberSearchFilter()
         var verifiedFilterEnabled = prefs.getVerifiedFilterEnabled()
         var showPlaylistTotalDuration = prefs.getShowPlaylistTotalDuration()
+        var trackRemovalMethod = prefs.getTrackRemovalMethod()
         var customFontEnabled = prefs.getCustomFontEnabled()
         var showHomeListeningStats = prefs.getShowHomeListeningStats()
         var showHomeYourMix = prefs.getShowHomeYourMix()
@@ -431,6 +436,16 @@ internal fun rememberSettingsSearchCatalog(
             createSearchEntry(
                 context = context,
                 englishContext = englishContext,
+                titleRes = R.string.pref_gyroscope_covers,
+                subtitleRes = R.string.pref_gyroscope_covers_desc,
+                categoryName = catInterface,
+                icon = Icons.Rounded.Layers,
+                route = "appearance_settings",
+                highlightKey = "pref_gyroscope_covers"
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
                 titleRes = R.string.pref_animated_covers_fade_ui,
                 subtitleRes = R.string.pref_animated_covers_fade_ui_desc,
                 categoryName = catInterface,
@@ -532,7 +547,50 @@ internal fun rememberSettingsSearchCatalog(
                 icon = Icons.Rounded.DeleteSweep,
                 route = "appearance_settings",
                 highlightKey = "pref_track_removal",
-                keywords = listOf("remove", "delete", "supprimer", "retirer", "swipe", "glisser", "playlist", "track", "titre", "menu")
+                keywords = listOf("remove", "delete", "supprimer", "retirer", "swipe", "glisser", "playlist", "track", "titre", "menu", "toggle", "disable", "off", "lock", "désactiver", "verrouiller"),
+                hasSwitch = true,
+                switchState = trackRemovalMethod.isRemovalAllowed,
+                onSwitchChange = {
+                    prefs.setTrackRemovalEnabled(it)
+                    trackRemovalMethod = prefs.getTrackRemovalMethod()
+                    onPreferenceChange()
+                }
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.pref_feed_official_only,
+                subtitleRes = R.string.pref_feed_official_only_desc,
+                categoryName = catInterface,
+                icon = Icons.Rounded.Verified,
+                route = "appearance_settings",
+                highlightKey = "pref_feed_official_only",
+                keywords = listOf("feed", "лента", "official", "официальные", "verified", "верифицированные", "pro", "isrc", "артисты", "артисты"),
+                hasSwitch = true,
+                switchState = feedOfficialOnly,
+                onSwitchChange = {
+                    feedOfficialOnly = it
+                    prefs.setFeedOfficialOnlyEnabled(it)
+                    onPreferenceChange()
+                }
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.pref_feed_video_samples,
+                subtitleRes = R.string.pref_feed_video_samples_desc,
+                categoryName = catInterface,
+                icon = Icons.Rounded.PlayArrow,
+                route = "appearance_settings",
+                highlightKey = "pref_feed_video_samples",
+                keywords = listOf("feed", "youtube", "video", "samples"),
+                hasSwitch = true,
+                switchState = feedVideoSamples,
+                onSwitchChange = {
+                    feedVideoSamples = it
+                    prefs.setFeedVideoSamplesEnabled(it)
+                    onPreferenceChange()
+                }
             ),
             createSearchEntry(
                 context = context,
@@ -814,6 +872,26 @@ internal fun rememberSettingsSearchCatalog(
             createSearchEntry(
                 context = context,
                 englishContext = englishContext,
+                titleRes = R.string.pref_queue_preserve_upcoming,
+                subtitleRes = R.string.pref_queue_preserve_upcoming_sub,
+                categoryName = catAudio,
+                icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                route = "audio_playback_settings",
+                highlightKey = "pref_queue_preserve_upcoming",
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.pref_keep_played_tracks_visible,
+                subtitleRes = R.string.pref_keep_played_tracks_visible_sub,
+                categoryName = catAudio,
+                icon = Icons.Rounded.History,
+                route = "audio_playback_settings",
+                highlightKey = "pref_keep_played_tracks_visible",
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
                 titleRes = R.string.pref_save_position,
                 subtitleRes = R.string.pref_save_position_sub,
                 categoryName = catAudio,
@@ -1058,7 +1136,7 @@ internal fun rememberSettingsSearchCatalog(
                 titleRes = R.string.diag_hero_title,
                 categoryName = catAudio,
                 icon = Icons.Rounded.GraphicEq,
-                route = "audio_playback_settings",
+                route = "audio_quality_settings",
                 highlightKey = "diag_hero_title",
                 keywords = listOf("audio path", "codec", "bitrate", "resampling")
             ),
@@ -1072,6 +1150,23 @@ internal fun rememberSettingsSearchCatalog(
                 route = "audio_playback_settings",
                 highlightKey = if (skipSilence) "pref_instant_skip_silence" else "pref_skip_silence",
                 keywords = listOf("silence", "instant")
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.pref_pause_on_audio_focus_loss,
+                subtitleRes = R.string.pref_pause_on_audio_focus_loss_sub,
+                categoryName = catAudio,
+                icon = Icons.Rounded.PauseCircle,
+                route = "audio_playback_settings",
+                highlightKey = "pref_pause_on_audio_focus_loss",
+                keywords = listOf("audio focus", "audio mixing", "tiktok"),
+                hasSwitch = true,
+                switchState = prefs.getPauseOnAudioFocusLoss(),
+                onSwitchChange = {
+                    prefs.setPauseOnAudioFocusLoss(it)
+                    onPreferenceChange()
+                }
             ),
             createSearchEntry(
                 context = context,
@@ -1102,7 +1197,7 @@ internal fun rememberSettingsSearchCatalog(
                 subtitleRes = R.string.pref_usb_bit_perfect_sub,
                 categoryName = catSources,
                 icon = Icons.Rounded.Usb,
-                route = "audio_playback_settings",
+                route = "audio_quality_settings",
                 highlightKey = "pref_usb_bit_perfect",
                 keywords = listOf("usb", "dac", "bit", "perfect", "audiophile"),
                 hasSwitch = true,
@@ -1129,6 +1224,40 @@ internal fun rememberSettingsSearchCatalog(
                 onSwitchChange = {
                     discordRpc = it
                     prefs.setDiscordRpcEnabled(it)
+                    onPreferenceChange()
+                }
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.discord_listen_along_title,
+                subtitleRes = R.string.discord_listen_along_desc,
+                categoryName = catSources,
+                icon = Icons.Rounded.Headphones,
+                route = "discord_settings",
+                keywords = listOf("discord", "rpc", "presence", "listen along", "together", "live", "écouter ensemble", "lien", "link"),
+                hasSwitch = true,
+                switchState = discordListenAlong,
+                onSwitchChange = {
+                    discordListenAlong = it
+                    prefs.setDiscordListenAlongEnabled(it)
+                    onPreferenceChange()
+                }
+            ),
+            createSearchEntry(
+                context = context,
+                englishContext = englishContext,
+                titleRes = R.string.discord_auto_live_title,
+                subtitleRes = R.string.discord_auto_live_desc,
+                categoryName = catSources,
+                icon = Icons.Rounded.Podcasts,
+                route = "discord_settings",
+                keywords = listOf("discord", "rpc", "presence", "listen along", "together", "live", "broadcast", "strangers", "direct"),
+                hasSwitch = true,
+                switchState = discordAutoLive,
+                onSwitchChange = {
+                    discordAutoLive = it
+                    prefs.setDiscordAutoLiveEnabled(it)
                     onPreferenceChange()
                 }
             ),

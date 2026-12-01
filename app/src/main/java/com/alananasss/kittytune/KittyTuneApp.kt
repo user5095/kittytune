@@ -8,6 +8,8 @@ import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
 import coil.map.Mapper
+import coil.size.pxOrElse
+import com.alananasss.kittytune.ui.youtubeArtworkUpgrades
 import com.alananasss.kittytune.utils.Config
 import com.alananasss.kittytune.utils.LocaleUtils
 import com.zionhuang.innertube.YouTube
@@ -71,11 +73,11 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
             // exchange, so its "sync now" button could not fetch anything and sync looked one-way — which
             // it was.
             com.alananasss.kittytune.data.sync.SyncService.startIfWanted()
-            // Anything the log holds that the statistics table is missing goes back in — see
-            // [SyncApply.reconcile] for the data loss this repairs (issue #33).
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                runCatching { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }
-            }
+        }
+        // The journal can recover listens even with the other device disconnected or unpaired.
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }
+                .onFailure { android.util.Log.e("SyncApply", "Could not recover listening statistics", it) }
         }
     }
 
@@ -144,6 +146,15 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
                                 if (light != null && light != data) {
                                     req = req.newBuilder().data(light).build()
                                 }
+                            }
+                        } else if (urlStr != null) {
+                            val displayPixels = minOf(
+                                chain.size.width.pxOrElse { 0 },
+                                chain.size.height.pxOrElse { 0 }
+                            )
+                            for (url in youtubeArtworkUpgrades(urlStr, displayPixels)) {
+                                val upgraded = chain.proceed(req.newBuilder().data(url).build())
+                                if (upgraded is coil.request.SuccessResult) return upgraded
                             }
                         }
 

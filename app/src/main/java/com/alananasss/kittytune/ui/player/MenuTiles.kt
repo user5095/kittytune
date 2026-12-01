@@ -23,6 +23,7 @@ object MenuTiles {
         Tile("repeat", R.string.menu_repeat),
         Tile("play_next", R.string.menu_play_next),
         Tile("add_queue", R.string.menu_add_queue),
+        Tile("together_next", R.string.together_propose_session),
         Tile("comments", R.string.menu_comments),
         Tile("repost", R.string.menu_repost),
         Tile("details", R.string.menu_details),
@@ -43,6 +44,7 @@ object MenuTiles {
         Tile("block_artist", R.string.menu_block_artist),
         Tile("download", R.string.btn_download),
         Tile("connect", R.string.slot_connect),
+        Tile("listen_together", R.string.together_listen),
     )
 
     val PLAYLIST = listOf(
@@ -55,6 +57,7 @@ object MenuTiles {
         Tile("go_artist", R.string.menu_go_artist),
         Tile("share", R.string.btn_share),
         Tile("download", R.string.btn_download),
+        Tile("track_removal", R.string.menu_track_removal),
     )
 
     fun defaultHidden(menu: String): Set<String> =
@@ -88,6 +91,7 @@ object MenuTiles {
         "repeat" -> Icons.Rounded.Repeat
         "play_next" -> Icons.AutoMirrored.Rounded.PlaylistPlay
         "add_queue" -> Icons.AutoMirrored.Rounded.QueueMusic
+        "together_next" -> Icons.Rounded.Groups
         "comments" -> Icons.Rounded.ChatBubbleOutline
         "repost" -> Icons.Rounded.Repeat
         "details" -> Icons.Rounded.Info
@@ -109,6 +113,8 @@ object MenuTiles {
         "block_artist" -> Icons.Rounded.PersonOff
         "play" -> Icons.Rounded.PlayArrow
         "connect" -> Icons.Rounded.Devices
+        "listen_together" -> Icons.Rounded.Podcasts
+        "track_removal" -> Icons.Rounded.DeleteSweep
         else -> Icons.Rounded.Apps
     }
 }

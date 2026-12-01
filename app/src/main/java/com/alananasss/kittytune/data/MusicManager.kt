@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider
+import androidx.media3.common.MediaMetadata
 import androidx.media3.exoplayer.drm.DrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
@@ -76,6 +77,7 @@ import com.alananasss.kittytune.ui.player.audio.AsmrVocalAudioProcessor
 import com.alananasss.kittytune.ui.player.audio.NightDriveAudioProcessor
 import com.alananasss.kittytune.ui.player.EqualizerState
 import com.alananasss.kittytune.ui.player.audio.EqualizerAudioProcessor
+import com.alananasss.kittytune.ui.player.audio.FxDeck
 import com.alananasss.kittytune.audio.ai.AiDetectionAudioProcessor
 import com.alananasss.kittytune.audio.ai.AiDetectionManager
 import com.alananasss.kittytune.audio.silence.SilenceDetectorAudioProcessor
@@ -234,6 +236,10 @@ object MusicManager {
 
     private var exoPlayerFactory: ((Int) -> ExoPlayer)? = null
 
+    /** What the player reads through (soundtune:// resolution, cache, Deezer), for the effects export to read the same. */
+    var exportDataSourceFactory: androidx.media3.datasource.DataSource.Factory? = null
+        private set
+
     val player: ExoPlayer
         get() = if (activePlayerIndex == 1) _player1!! else getOrInitPlayer2()
 
@@ -288,16 +294,22 @@ object MusicManager {
 
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioFocusPreferences: PlayerPreferences? = null
+    private var audioFocusPreferenceJob: Job? = null
     private var hasAudioFocus = false
     private var androidAutoProjected = false
     private var playersPausedForFocus = emptyList<ExoPlayer>()
 
+    private fun shouldManageAudioFocus(): Boolean =
+        androidAutoProjected || audioFocusPreferences?.getPauseOnAudioFocusLoss() == true
+
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (!hasAudioFocus || !shouldManageAudioFocus()) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 playersPausedForFocus = emptyList()
                 abandonAudioFocus()
-                listOfNotNull(_player1, _player2).forEach { it.pause() }
+                playWhenReadyRequested = false
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 val playing = listOfNotNull(_player1, _player2).filter { it.playWhenReady }
@@ -316,15 +328,20 @@ object MusicManager {
     }
 
     private fun updateAudioFocus() {
+        if (!shouldManageAudioFocus()) {
+            playersPausedForFocus = emptyList()
+            abandonAudioFocus()
+            return
+        }
         if (playersPausedForFocus.isNotEmpty()) return
         // The two decks overlap during a crossfade and share one Android media focus request.
         val wantsFocus = listOfNotNull(_player1, _player2).any {
             it.playWhenReady && (it.playbackState == Player.STATE_BUFFERING || it.playbackState == Player.STATE_READY)
         }
-        if (!wantsFocus) {
-            abandonAudioFocus()
-        } else if (androidAutoProjected) {
+        if (wantsFocus) {
             requestAudioFocus()
+        } else {
+            abandonAudioFocus()
         }
     }
 
@@ -338,8 +355,8 @@ object MusicManager {
     fun setAndroidAutoProjected(projected: Boolean) {
         if (androidAutoProjected == projected) return
         androidAutoProjected = projected
-        // Android Auto takes focus during setup. Request it once the projection can consume media.
-        if (projected) updateAudioFocus() else if (!isCrossfadingOut && playersPausedForFocus.isEmpty()) abandonAudioFocus()
+        // Projected playback needs media focus even when phone playback can mix with other apps.
+        updateAudioFocus()
     }
 
     private fun abandonAudioFocus() {
@@ -424,7 +441,6 @@ object MusicManager {
 
         if (mVolumeChangeReceiver == null) {
             val receiver = object : android.content.BroadcastReceiver() {
-                val prefsLocal = PlayerPreferences(context)
                 override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
                     handleVolumeChanged(ctx ?: context)
                 }
@@ -441,7 +457,10 @@ object MusicManager {
 
     private fun handleVolumeChanged(context: Context) {
         val prefs = PlayerPreferences(context)
-        if (!prefs.getPauseOnMute()) return
+        if (!prefs.getPauseOnMute()) {
+            wasPlayingBeforeMute = false
+            return
+        }
         val am = audioManager ?: return
         try {
             val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -454,7 +473,7 @@ object MusicManager {
                 }
             } else if (current > 0 && wasPlayingBeforeMute) {
                 wasPlayingBeforeMute = false
-                if (p.playbackState == Player.STATE_READY) {
+                if (prefs.getResumeOnUnmute() && p.playbackState == Player.STATE_READY) {
                     p.play()
                 }
             }
@@ -511,6 +530,18 @@ object MusicManager {
         _trackUpdatedFlow.tryEmit(updatedTrack)
     }
 
+    fun updateArtwork(request: MediaItem, bytes: ByteArray) {
+        for (deck in listOfNotNull(_player1, _player2)) {
+            for (index in 0 until deck.mediaItemCount) {
+                val item = deck.getMediaItemAt(index)
+                if (item !== request) continue
+                val metadata = item.mediaMetadata.buildUpon()
+                    .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER).build()
+                deck.replaceMediaItem(index, item.buildUpon().setMediaMetadata(metadata).build())
+            }
+        }
+    }
+
     fun notifyTrackDeleted(trackId: Long) {
         _trackDeletedFlow.tryEmit(trackId)
     }
@@ -524,40 +555,42 @@ object MusicManager {
     private var preloadedTrack: Track? = null
 
     private val aiDetectionProcessors = listOf(AiDetectionAudioProcessor(), AiDetectionAudioProcessor())
-    private val eightDProcessors = listOf(EightDAudioProcessor(), EightDAudioProcessor())
-    private val fxProcessors = listOf(FxAudioProcessor(), FxAudioProcessor())
-    private val reverbProcessors = listOf(ReverbAudioProcessor(), ReverbAudioProcessor())
-    private val earrapeProcessors = listOf(EarrapeAudioProcessor(), EarrapeAudioProcessor())
-    private val monoProcessors = listOf(MonoAudioProcessor(), MonoAudioProcessor())
+    /** The creative effects of each deck, as one set the export renderer builds too. */
+    private val fxDecks = listOf(FxDeck(), FxDeck())
+    private val eightDProcessors = fxDecks.map { it.eightD }
+    private val fxProcessors = fxDecks.map { it.fx }
+    private val reverbProcessors = fxDecks.map { it.reverb }
+    private val earrapeProcessors = fxDecks.map { it.earrape }
+    private val monoProcessors = fxDecks.map { it.mono }
     private val normalizerProcessors = listOf(TrackNormalizerProcessor(), TrackNormalizerProcessor())
     private val safetyLimiterProcessors = listOf(SafetyLimiterProcessor(), SafetyLimiterProcessor())
-    private val vintageMp3Processors = listOf(VintageMp3AudioProcessor(), VintageMp3AudioProcessor())
-    private val vocalRemoverProcessors = listOf(VocalRemoverAudioProcessor(), VocalRemoverAudioProcessor())
-    private val vocalBoostProcessors = listOf(VocalBoostAudioProcessor(), VocalBoostAudioProcessor())
-    private val flangerProcessors = listOf(FlangerAudioProcessor(), FlangerAudioProcessor())
-    private val partyNextDoorProcessors = listOf(PartyNextDoorAudioProcessor(), PartyNextDoorAudioProcessor())
-    private val superWideProcessors = listOf(SuperWideAudioProcessor(), SuperWideAudioProcessor())
-    private val vinylLoFiProcessors = listOf(VinylLoFiAudioProcessor(), VinylLoFiAudioProcessor())
-    private val phaserProcessors = listOf(PhaserAudioProcessor(), PhaserAudioProcessor())
-    private val megaphoneProcessors = listOf(MegaphoneRadioAudioProcessor(), MegaphoneRadioAudioProcessor())
-    private val robotVocoderProcessors = listOf(RobotVocoderAudioProcessor(), RobotVocoderAudioProcessor())
-    private val chorusProcessors = listOf(ChorusAudioProcessor(), ChorusAudioProcessor())
-    private val underwaterProcessors = listOf(UnderwaterAudioProcessor(), UnderwaterAudioProcessor())
-    private val tranceGateProcessors = listOf(TranceGateAudioProcessor(), TranceGateAudioProcessor())
-    private val pingPongDelayProcessors = listOf(PingPongDelayAudioProcessor(), PingPongDelayAudioProcessor())
-    private val chiptuneProcessors = listOf(ChiptuneAudioProcessor(), ChiptuneAudioProcessor())
-    private val shimmerReverbProcessors = listOf(ShimmerReverbAudioProcessor(), ShimmerReverbAudioProcessor())
-    private val rotarySpeakerProcessors = listOf(RotarySpeakerAudioProcessor(), RotarySpeakerAudioProcessor())
-    private val tapeSaturationProcessors = listOf(TapeSaturationAudioProcessor(), TapeSaturationAudioProcessor())
-    private val subOctaverProcessors = listOf(SubOctaverAudioProcessor(), SubOctaverAudioProcessor())
-    private val emptyMallProcessors = listOf(EmptyMallAudioProcessor(), EmptyMallAudioProcessor())
-    private val gramophoneProcessors = listOf(GramophoneAudioProcessor(), GramophoneAudioProcessor())
-    private val reverseEchoProcessors = listOf(ReverseEchoAudioProcessor(), ReverseEchoAudioProcessor())
-    private val stadiumProcessors = listOf(StadiumAudioProcessor(), StadiumAudioProcessor())
-    private val cassetteWalkmanProcessors = listOf(CassetteWalkmanAudioProcessor(), CassetteWalkmanAudioProcessor())
-    private val asmrVocalProcessors = listOf(AsmrVocalAudioProcessor(), AsmrVocalAudioProcessor())
-    private val nightDriveProcessors = listOf(NightDriveAudioProcessor(), NightDriveAudioProcessor())
-    private val equalizerProcessors = listOf(EqualizerAudioProcessor(), EqualizerAudioProcessor())
+    private val vintageMp3Processors = fxDecks.map { it.vintageMp3 }
+    private val vocalRemoverProcessors = fxDecks.map { it.vocalRemover }
+    private val vocalBoostProcessors = fxDecks.map { it.vocalBoost }
+    private val flangerProcessors = fxDecks.map { it.flanger }
+    private val partyNextDoorProcessors = fxDecks.map { it.partyNextDoor }
+    private val superWideProcessors = fxDecks.map { it.superWide }
+    private val vinylLoFiProcessors = fxDecks.map { it.vinylLoFi }
+    private val phaserProcessors = fxDecks.map { it.phaser }
+    private val megaphoneProcessors = fxDecks.map { it.megaphone }
+    private val robotVocoderProcessors = fxDecks.map { it.robotVocoder }
+    private val chorusProcessors = fxDecks.map { it.chorus }
+    private val underwaterProcessors = fxDecks.map { it.underwater }
+    private val tranceGateProcessors = fxDecks.map { it.tranceGate }
+    private val pingPongDelayProcessors = fxDecks.map { it.pingPongDelay }
+    private val chiptuneProcessors = fxDecks.map { it.chiptune }
+    private val shimmerReverbProcessors = fxDecks.map { it.shimmerReverb }
+    private val rotarySpeakerProcessors = fxDecks.map { it.rotarySpeaker }
+    private val tapeSaturationProcessors = fxDecks.map { it.tapeSaturation }
+    private val subOctaverProcessors = fxDecks.map { it.subOctaver }
+    private val emptyMallProcessors = fxDecks.map { it.emptyMall }
+    private val gramophoneProcessors = fxDecks.map { it.gramophone }
+    private val reverseEchoProcessors = fxDecks.map { it.reverseEcho }
+    private val stadiumProcessors = fxDecks.map { it.stadium }
+    private val cassetteWalkmanProcessors = fxDecks.map { it.cassetteWalkman }
+    private val asmrVocalProcessors = fxDecks.map { it.asmrVocal }
+    private val nightDriveProcessors = fxDecks.map { it.nightDrive }
+    private val equalizerProcessors = fxDecks.map { it.equalizer }
     private val automixDuckProcessors = listOf(
         com.alananasss.kittytune.audio.automix.AutomixDuckAudioProcessor(),
         com.alananasss.kittytune.audio.automix.AutomixDuckAudioProcessor()
@@ -670,18 +703,9 @@ object MusicManager {
                 val request = chain.request()
                 val urlStr = request.url.toString()
                 val builder = request.newBuilder()
-                if (urlStr.contains("googlevideo.com") || urlStr.contains("youtube.com")) {
-                    val ua = if (org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.isAndroidStreamingUrl(urlStr)) {
-                        org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.getAndroidUserAgent(null)
-                    } else if (org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.isVisionOsStreamingUrl(urlStr)) {
-                        org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.getVisionOsUserAgent(null)
-                    } else {
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                    }
-                    builder.header("User-Agent", ua)
-                    builder.header("Accept", "*/*")
-                    builder.header("Origin", "https://www.youtube.com")
-                    builder.header("Referer", "https://www.youtube.com/")
+                val youtubeHeaders = YoutubeAudioResolver.requestHeaders(urlStr)
+                if (youtubeHeaders.isNotEmpty()) {
+                    youtubeHeaders.forEach { (name, value) -> builder.header(name, value) }
                 } else if (request.header("User-Agent") == null) {
                     builder.header("User-Agent", customUserAgent)
                 }
@@ -693,52 +717,8 @@ object MusicManager {
         val defaultDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val deezerAwareDataSourceFactory = com.alananasss.kittytune.audio.providers.deezer.DeezerAudioAwareDataSourceFactory(defaultDataSourceFactory)
 
-        val downloadCache = com.alananasss.kittytune.data.local.ExoCacheManager.getDownloadCache(context)
-        val playbackCache = com.alananasss.kittytune.data.local.ExoCacheManager.getPlaybackCache(context)
-
-        val downloadCacheFactory = androidx.media3.datasource.cache.CacheDataSource.Factory()
-            .setCache(downloadCache)
-            .setUpstreamDataSourceFactory(deezerAwareDataSourceFactory)
-            .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-
-        val playbackCacheFactory = androidx.media3.datasource.cache.CacheDataSource.Factory()
-            .setCache(playbackCache)
-            .setUpstreamDataSourceFactory(deezerAwareDataSourceFactory)
-            .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-
-        val tieredCacheDataSourceFactory = androidx.media3.datasource.DataSource.Factory {
-            val downloadSource = downloadCacheFactory.createDataSource()
-            val playbackSource = playbackCacheFactory.createDataSource()
-            object : androidx.media3.datasource.DataSource {
-                private var currentSource: androidx.media3.datasource.DataSource = playbackSource
-
-                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
-                    downloadSource.addTransferListener(transferListener)
-                    playbackSource.addTransferListener(transferListener)
-                }
-
-                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
-                    val key = dataSpec.key ?: dataSpec.uri.toString()
-                    val isDownloaded = try {
-                        downloadCache.keys.contains(key)
-                    } catch (_: Exception) {
-                        false
-                    }
-                    currentSource = if (isDownloaded) downloadSource else playbackSource
-                    return currentSource.open(dataSpec)
-                }
-
-                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    return currentSource.read(buffer, offset, length)
-                }
-
-                override fun getUri(): android.net.Uri? = currentSource.uri
-
-                override fun close() {
-                    currentSource.close()
-                }
-            }
-        }
+        val tieredCacheDataSourceFactory = com.alananasss.kittytune.data.local.ExoCacheManager
+            .getPlaybackCacheFactory(context, deezerAwareDataSourceFactory)
 
         val resolvingDataSourceFactory = ResolvingDataSource.Factory(tieredCacheDataSourceFactory, object : ResolvingDataSource.Resolver {
             override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
@@ -754,7 +734,11 @@ object MusicManager {
                             runBlocking(Dispatchers.IO) {
                                 try {
                                     val db = AppDatabase.getDatabase(context).downloadDao()
-                                    val localTrack = db.getTrack(trackId)
+                                    val selected = currentTrack?.takeIf { it.id == trackId }
+                                        ?: preloadedTrack?.takeIf { it.id == trackId }
+                                    val localTrack = selected?.let { track ->
+                                        db.getTrack(trackId)?.takeIf { it.matchesPlayback(track) }
+                                    }
                                     if (localTrack != null && localTrack.localAudioPath.isNotEmpty()) {
                                         if (localTrack.localAudioPath.startsWith("exo_cache://")) {
                                             val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
@@ -796,7 +780,7 @@ object MusicManager {
                                         if (needsFullTrack && trackId > 0 && idIsSoundCloud) {
                                             val api = RetrofitClient.create(context)
                                             val tracks = api.getTracksByIds(trackId.toString())
-                                            val fetchedTrack = tracks.firstOrNull()
+                                            val fetchedTrack = tracks.firstOrNull { it.id == trackId }
 
                                             if (fetchedTrack != null) {
                                                 trackToResolve = fetchedTrack
@@ -843,26 +827,28 @@ object MusicManager {
 
         val drmSessionManagerProvider = object : DrmSessionManagerProvider {
             override fun get(mediaItem: MediaItem): DrmSessionManager {
-                var finalKeySetId: ByteArray? = null
-                var finalToken: String? = null
                 val trackId = mediaItem.mediaId.toLongOrNull()
-
-                if (trackId != null) {
-                    finalToken = getDrmToken(trackId)
-
-                    try {
+                val finalToken = trackId?.let { getDrmToken(it) }
+                val configuration = mediaItem.localConfiguration
+                val finalKeySetId = PlaybackSetup.offlineKey(
+                    prepared = configuration?.tag === PlaybackSetup.Prepared,
+                    embedded = configuration?.drmConfiguration?.keySetId,
+                ) {
+                    if (trackId == null) null else try {
+                        // Unresolved media-session items still need the legacy offline lookup.
                         runBlocking(Dispatchers.IO) {
-                            val db = AppDatabase.getDatabase(context).downloadDao()
-                            val localTrack = db.getTrack(trackId)
-                            if (localTrack != null && localTrack.localAudioPath.startsWith("exo_cache://")) {
-                                val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
-                                val tokenStr = parts.getOrNull(2)
-                                if (!tokenStr.isNullOrEmpty()) {
-                                    finalKeySetId = android.util.Base64.decode(tokenStr, android.util.Base64.NO_WRAP)
-                                }
+                            val localTrack = AppDatabase.getDatabase(context).downloadDao().getTrack(trackId)
+                            val path = localTrack?.localAudioPath
+                            val token = path?.takeIf { it.startsWith("exo_cache://") }
+                                ?.removePrefix("exo_cache://")?.split("::", limit = 3)?.getOrNull(2)
+                            token?.takeIf { it.isNotEmpty() }?.let {
+                                android.util.Base64.decode(it, android.util.Base64.NO_WRAP)
                             }
                         }
-                    } catch (e: Exception) { e.printStackTrace() }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        null
+                    }
                 }
 
                 if (finalKeySetId != null) {
@@ -924,6 +910,7 @@ object MusicManager {
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
+        exportDataSourceFactory = resolvingDataSourceFactory
         val createExoPlayer = { index: Int ->
             ExoPlayer.Builder(context.applicationContext)
                 .setLoadControl(loadControl)
@@ -945,17 +932,19 @@ object MusicManager {
                             val dspList = arrayOf<androidx.media3.common.audio.AudioProcessor>(
                                 normalizerProcessors[index], silenceProc, aiDetectionProcessors[index], hapticProc,
                                 liveBeatProcessors[index], duckProc, stemProc, mixSweepProc, equalizerProcessors[index],
-                                vocalRemoverProcessors[index], vocalBoostProcessors[index], tapeSaturationProcessors[index],
-                                subOctaverProcessors[index], chorusProcessors[index], flangerProcessors[index],
-                                phaserProcessors[index], rotarySpeakerProcessors[index], robotVocoderProcessors[index],
-                                tranceGateProcessors[index], underwaterProcessors[index], partyNextDoorProcessors[index],
-                                emptyMallProcessors[index], superWideProcessors[index], pingPongDelayProcessors[index],
-                                reverseEchoProcessors[index], stadiumProcessors[index], cassetteWalkmanProcessors[index],
-                                asmrVocalProcessors[index], nightDriveProcessors[index], fxProcessors[index],
-                                reverbProcessors[index], shimmerReverbProcessors[index], eightDProcessors[index],
-                                earrapeProcessors[index], monoProcessors[index], vinylLoFiProcessors[index],
-                                gramophoneProcessors[index], megaphoneProcessors[index], chiptuneProcessors[index],
-                                vintageMp3Processors[index], safetyLimiterProcessors[index]
+                                com.alananasss.kittytune.ui.player.audio.PlayerEffectsAudioProcessor(arrayOf(
+                                    vocalRemoverProcessors[index], vocalBoostProcessors[index], tapeSaturationProcessors[index],
+                                    subOctaverProcessors[index], chorusProcessors[index], flangerProcessors[index],
+                                    phaserProcessors[index], rotarySpeakerProcessors[index], robotVocoderProcessors[index],
+                                    tranceGateProcessors[index], underwaterProcessors[index], partyNextDoorProcessors[index],
+                                    emptyMallProcessors[index], superWideProcessors[index], pingPongDelayProcessors[index],
+                                    reverseEchoProcessors[index], stadiumProcessors[index], cassetteWalkmanProcessors[index],
+                                    asmrVocalProcessors[index], nightDriveProcessors[index], fxProcessors[index],
+                                    reverbProcessors[index], shimmerReverbProcessors[index], eightDProcessors[index],
+                                    earrapeProcessors[index], monoProcessors[index], vinylLoFiProcessors[index],
+                                    gramophoneProcessors[index], megaphoneProcessors[index], chiptuneProcessors[index],
+                                    vintageMp3Processors[index]
+                                )), safetyLimiterProcessors[index]
                             )
 
                             return DefaultAudioSink.Builder(context)
@@ -1019,6 +1008,10 @@ object MusicManager {
         UsbAudioManager.findUsbDac()?.let { _player1?.setPreferredAudioDevice(it) }
         // init() applies the saved skip-silence preference before the deck exists; apply it now.
         applySkipSilenceSettings()
+        audioFocusPreferences = playerPrefs
+        audioFocusPreferenceJob = scope.launch {
+            playerPrefs.pauseOnAudioFocusLossFlow().collect { updateAudioFocus() }
+        }
     }
 
     private fun createAudioTrackAnalytics(playerIndex: Int) =
@@ -1107,11 +1100,7 @@ object MusicManager {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             super.onMediaItemTransition(mediaItem, reason)
             val isActivePlayer = (activePlayerIndex == 1 && playerIndex == 0) || (activePlayerIndex == 2 && playerIndex == 1)
-            if (isActivePlayer) {
-                com.alananasss.kittytune.audio.automix.AutomixManager.cancelAllBeatAnalyses()
-            } else {
-                return
-            }
+            if (!isActivePlayer) return
             appContext?.let { com.alananasss.kittytune.audio.haptics.PlayerHapticManager.getInstance(it).stopAllHaptics() }
             aiDetectionProcessors.forEach { it.resetForNewTrack() }
             if (mediaItem == null) {
@@ -1124,8 +1113,10 @@ object MusicManager {
             }
 
             val rawId = mediaItem.mediaId
-            val cleanIdString = if (rawId.contains(":")) rawId.substringBefore(":") else rawId
+            val cleanIdString = rawId.substringBefore(':').removePrefix("yt_")
             val trackId = cleanIdString.toLongOrNull() ?: rawId.hashCode().toLong()
+            com.alananasss.kittytune.audio.automix.AutomixManager
+                .cancelImmediateBeatAnalyses(keepSongId = trackId.toString())
 
             if (preloadedTrack != null && preloadedTrack?.id == trackId) {
                 currentTrack = preloadedTrack
@@ -1164,9 +1155,9 @@ object MusicManager {
         _player2?.repeatMode = mode
     }
 
-    data class PrebufferedTransition(
+    private data class PrebufferedTransition(
         val player: ExoPlayer,
-        val trackId: Long,
+        val trackKey: PlaybackTrackKey,
         val plan: com.alananasss.kittytune.audio.automix.AutomixPlan?,
         val basePlaybackParams: PlaybackParameters
     )
@@ -1174,9 +1165,9 @@ object MusicManager {
     @Volatile
     private var prebuffered: PrebufferedTransition? = null
 
-    fun isPrebuffered(trackId: Long): Boolean {
+    fun isPrebuffered(track: Track): Boolean {
         val pb = prebuffered ?: return false
-        return pb.trackId == trackId && pb.player.playbackState != Player.STATE_IDLE
+        return pb.trackKey == track.playbackKey() && pb.player.playbackState != Player.STATE_IDLE
     }
 
     fun releasePrebuffered() {
@@ -1199,7 +1190,7 @@ object MusicManager {
         automixPlan: com.alananasss.kittytune.audio.automix.AutomixPlan? = null
     ) {
         if (isCrossfadingOut) return
-        if (isPrebuffered(nextTrack.id)) return
+        if (isPrebuffered(nextTrack)) return
         if (bitPerfectBlocksResample) return
 
         val inactivePlayer = if (activePlayerIndex == 1) getOrInitPlayer2() else _player1!!
@@ -1222,7 +1213,7 @@ object MusicManager {
             }
 
             inactivePlayer.prepare()
-            prebuffered = PrebufferedTransition(inactivePlayer, nextTrack.id, automixPlan, baseParams)
+            prebuffered = PrebufferedTransition(inactivePlayer, nextTrack.playbackKey(), automixPlan, baseParams)
         } catch (e: Exception) {
             Log.w("MusicManager", "Failed to prebuffer transition for track ${nextTrack.id}: ${e.message}")
         }
@@ -1308,7 +1299,8 @@ object MusicManager {
         }
         val synchronizedStartMs = (startPositionMs + (djPhaseOffsetMs * effectiveTempoRatio).toLong()).coerceAtLeast(0L)
 
-        if (pb != null && pb.player == newPlayer && targetTrackId != null && pb.trackId == targetTrackId) {
+        val targetTrackKey = currentTrack?.takeIf { it.id == targetTrackId }?.playbackKey()
+        if (pb != null && pb.player == newPlayer && targetTrackId != null && pb.trackKey == targetTrackKey) {
             isAdopted = true
             basePlaybackParams = pb.basePlaybackParams
             prebuffered = null
@@ -1360,7 +1352,6 @@ object MusicManager {
         }
 
         val shouldPlayInitial = playWhenReadyRequested
-        if (shouldPlayInitial) requestAudioFocus()
         newPlayer.playWhenReady = shouldPlayInitial
         if (shouldPlayInitial) {
             newPlayer.play()
@@ -1796,9 +1787,10 @@ object MusicManager {
                     }
                 } catch (_: Exception) {}
 
+                val releaseTarget = requestedPlaybackParameters(basePlaybackParams)
                 try {
-                    if (stillOwnsTransition && oldPlayer.playbackParameters != basePlaybackParams) {
-                        oldPlayer.playbackParameters = basePlaybackParams
+                    if (stillOwnsTransition && oldPlayer.playbackParameters != releaseTarget) {
+                        oldPlayer.playbackParameters = releaseTarget
                     }
                 } catch (_: Exception) {}
 
@@ -1830,25 +1822,27 @@ object MusicManager {
                         } catch (_: Exception) {}
                     } else {
                         val currentParams = newPlayer.playbackParameters
-                        if (currentParams != basePlaybackParams) {
+                        if (currentParams != releaseTarget) {
                             scope.launch {
                                 val releaseSchedule =
                                     if (effectivePlan?.tempoSyncEnabled == true) {
                                         com.alananasss.kittytune.audio.automix.MixTransitionPresets.tempoReleaseSchedule(
                                             fromSpeed = currentParams.speed,
-                                            toSpeed = basePlaybackParams.speed,
+                                            toSpeed = releaseTarget.speed,
                                             bpm = presetBpm,
                                         )
                                     } else emptyList()
                                 if (releaseSchedule.isNotEmpty()) {
                                     var previousAtMs = 0L
                                     val startPitch = currentParams.pitch
-                                    val endPitch = basePlaybackParams.pitch
+                                    val endPitch = releaseTarget.pitch
                                     val lastIndex = (releaseSchedule.size - 1).coerceAtLeast(1)
                                     for ((index, step) in releaseSchedule.withIndex()) {
                                         delay((step.atMs - previousAtMs).coerceAtLeast(0L))
                                         previousAtMs = step.atMs
-                                        if (!isActive || transitionSeq != myTransition) break
+                                        if (!isActive || transitionSeq != myTransition || bitPerfectBlocksResample ||
+                                            requestedPlaybackParameters(basePlaybackParams) != releaseTarget
+                                        ) break
                                         // Walk the harmonic pitch correction home together with the
                                         // tempo, otherwise the rest of the track stays transposed.
                                         val frac = if (releaseSchedule.size == 1) 1f else index.toFloat() / lastIndex
@@ -1860,12 +1854,14 @@ object MusicManager {
                                 } else {
                                     val rampSteps = 10
                                     val startSpeed = currentParams.speed
-                                    val endSpeed = basePlaybackParams.speed
+                                    val endSpeed = releaseTarget.speed
                                     val startPitch = currentParams.pitch
-                                    val endPitch = basePlaybackParams.pitch
+                                    val endPitch = releaseTarget.pitch
                                     for (step in 1..rampSteps) {
                                         delay(200)
-                                        if (!isActive || transitionSeq != myTransition) break
+                                        if (!isActive || transitionSeq != myTransition || bitPerfectBlocksResample ||
+                                            requestedPlaybackParameters(basePlaybackParams) != releaseTarget
+                                        ) break
                                         val frac = step.toFloat() / rampSteps
                                         val curSpeed = startSpeed + frac * (endSpeed - startSpeed)
                                         val curPitch = startPitch + frac * (endPitch - startPitch)
@@ -1917,6 +1913,12 @@ object MusicManager {
         inactivePlayer.prepare()
     }
 
+    private fun requestedPlaybackParameters(fallback: PlaybackParameters): PlaybackParameters {
+        if (bitPerfectBlocksResample) return PlaybackParameters.DEFAULT
+        val effects = lastEffectsState ?: return fallback
+        return PlaybackParameters(effects.speed, if (effects.isPitchEnabled) effects.speed else 1f)
+    }
+
     fun applyEffects(state: AudioEffectsState) {
         lastEffectsState = state
         if (isTransitionRunning()) {
@@ -1938,160 +1940,12 @@ object MusicManager {
             hapticMgr.bassBoostMultiplier = if (state.isBassBoostEnabled) (1.0f + state.bassBoostIntensity * 0.8f) else 1.0f
         }
 
-        eightDProcessors.forEach {
-            it.setEnabled(state.is8DEnabled)
-            it.setSpeed(state.eightDSpeed)
-        }
-        fxProcessors.forEach {
-            it.setEffects(state.isMuffledEnabled, state.isBassBoostEnabled)
-            it.setBassBoostGain(state.bassBoostIntensity)
-            it.setMuffledCutoff(state.muffledIntensity)
-        }
-        reverbProcessors.forEach {
-            it.setEnabled(state.isReverbEnabled)
-            it.setDecay(state.reverbIntensity)
-        }
-        earrapeProcessors.forEach {
-            it.setEnabled(state.isEarrapeEnabled)
-            it.setIntensity(state.earrapeIntensity)
-        }
-        monoProcessors.forEach {
-            it.setEnabled(state.isMonoEnabled)
-        }
+        fxDecks.forEach { it.applyEffects(state) }
         normalizerProcessors.forEach {
             it.setParameters(state.isNormalizationEnabled, state.normalizationLevel)
         }
         safetyLimiterProcessors.forEach {
             it.setEnabled(state.isNormalizationEnabled)
-        }
-        vintageMp3Processors.forEach {
-            it.setEnabled(state.isVintageMp3Enabled)
-            it.setCompression(state.vintageMp3Compression)
-        }
-        vocalRemoverProcessors.forEach {
-            it.setEnabled(state.isVocalRemoverEnabled)
-            it.setSuppressionLevel(state.vocalRemoverLevel)
-        }
-        vocalBoostProcessors.forEach {
-            it.setEnabled(state.isVocalBoostEnabled)
-            it.setIntensity(state.vocalBoostIntensity)
-        }
-        flangerProcessors.forEach {
-            it.setEnabled(state.isFlangerEnabled)
-            it.setIntensity(state.flangerIntensity)
-            it.setSpeed(state.flangerSpeed)
-        }
-        partyNextDoorProcessors.forEach {
-            it.setEnabled(state.isPartyNextDoorEnabled)
-            it.setIsolation(state.partyNextDoorIsolation)
-            it.setReverb(state.partyNextDoorReverb)
-            it.setBassRumble(state.partyNextDoorBassRumble)
-        }
-        superWideProcessors.forEach {
-            it.setEnabled(state.isSuperWideEnabled)
-            it.setWidth(state.superWideWidth)
-            it.setDepth(state.superWideDepth)
-        }
-        vinylLoFiProcessors.forEach {
-            it.setEnabled(state.isVinylLoFiEnabled)
-            it.setCrackles(state.vinylCrackles)
-            it.setFlutter(state.vinylFlutter)
-        }
-        phaserProcessors.forEach {
-            it.setEnabled(state.isPhaserEnabled)
-            it.setSpeed(state.phaserSpeed)
-            it.setFeedback(state.phaserFeedback)
-        }
-        megaphoneProcessors.forEach {
-            it.setEnabled(state.isMegaphoneEnabled)
-            it.setTone(state.megaphoneTone)
-            it.setDrive(state.megaphoneDrive)
-        }
-        robotVocoderProcessors.forEach {
-            it.setEnabled(state.isRobotVocoderEnabled)
-            it.setFrequency(state.robotFrequency)
-            it.setMix(state.robotMix)
-        }
-        chorusProcessors.forEach {
-            it.setEnabled(state.isChorusEnabled)
-            it.setRate(state.chorusRate)
-            it.setDepth(state.chorusDepth)
-        }
-        underwaterProcessors.forEach {
-            it.setEnabled(state.isUnderwaterEnabled)
-            it.setDepth(state.underwaterDepth)
-            it.setBubbles(state.underwaterBubbles)
-        }
-        tranceGateProcessors.forEach {
-            it.setEnabled(state.isTranceGateEnabled)
-            it.setSpeed(state.tranceGateSpeed)
-            it.setPattern(state.tranceGatePattern)
-            it.setMix(state.tranceGateMix)
-        }
-        pingPongDelayProcessors.forEach {
-            it.setEnabled(state.isPingPongDelayEnabled)
-            it.setDelayTime(state.pingPongDelayTime)
-            it.setFeedback(state.pingPongFeedback)
-        }
-        chiptuneProcessors.forEach {
-            it.setEnabled(state.isChiptuneEnabled)
-            it.setBits(state.chiptuneBits)
-            it.setSampleRateDown(state.chiptuneSampleRate)
-        }
-        shimmerReverbProcessors.forEach {
-            it.setEnabled(state.isShimmerReverbEnabled)
-            it.setSize(state.shimmerSize)
-            it.setShimmerMix(state.shimmerMix)
-        }
-        rotarySpeakerProcessors.forEach {
-            it.setEnabled(state.isRotarySpeakerEnabled)
-            it.setSpeed(state.rotarySpeed)
-            it.setDepth(state.rotaryDepth)
-        }
-        tapeSaturationProcessors.forEach {
-            it.setEnabled(state.isTapeSaturationEnabled)
-            it.setWarmth(state.tapeWarmth)
-            it.setExciter(state.tapeExciter)
-        }
-        subOctaverProcessors.forEach {
-            it.setEnabled(state.isSubOctaverEnabled)
-            it.setSubLevel(state.subOctaverLevel)
-            it.setSubCutoff(state.subOctaverCutoff)
-        }
-        emptyMallProcessors.forEach {
-            it.setEnabled(state.isEmptyMallEnabled)
-            it.setDistance(state.emptyMallDistance)
-            it.setGlassReverb(state.emptyMallReverb)
-        }
-        gramophoneProcessors.forEach {
-            it.setEnabled(state.isGramophoneEnabled)
-            it.setShellacAge(state.gramophoneAge)
-            it.setHornResonance(state.gramophoneHorn)
-        }
-        reverseEchoProcessors.forEach {
-            it.setEnabled(state.isReverseEchoEnabled)
-            it.setTime(state.reverseEchoTime)
-            it.setFeedback(state.reverseEchoFeedback)
-        }
-        stadiumProcessors.forEach {
-            it.setEnabled(state.isStadiumEnabled)
-            it.setStadiumSize(state.stadiumSize)
-            it.setAtmosphere(state.stadiumAtmosphere)
-        }
-        cassetteWalkmanProcessors.forEach {
-            it.setEnabled(state.isWalkmanEnabled)
-            it.setDrive(state.walkmanDrive)
-            it.setTapeHiss(state.walkmanHiss)
-        }
-        asmrVocalProcessors.forEach {
-            it.setEnabled(state.isAsmrVocalEnabled)
-            it.setProximity(state.asmrProximity)
-            it.setAirSheen(state.asmrAir)
-        }
-        nightDriveProcessors.forEach {
-            it.setEnabled(state.isNightDriveEnabled)
-            it.setCabinWidth(state.nightDriveCabin)
-            it.setRoadRumble(state.nightDriveRoad)
         }
 
         rainPlayer?.setEnabled(state.isRainEnabled)
@@ -2120,10 +1974,7 @@ object MusicManager {
     }
 
     fun applyEqualizer(state: EqualizerState) {
-        val gains = state.bandGainsDb.toFloatArray()
-        equalizerProcessors.forEach {
-            it.setParameters(state.isEnabled, state.preampDb, gains)
-        }
+        fxDecks.forEach { it.applyEqualizer(state) }
     }
 
     fun setGlobalStemLevels(vocal: Float, drum: Float, bass: Float) {
@@ -2142,6 +1993,9 @@ object MusicManager {
     }
 
     fun releasePlayer() {
+        audioFocusPreferenceJob?.cancel()
+        audioFocusPreferenceJob = null
+        audioFocusPreferences = null
         playersPausedForFocus = emptyList()
         abandonAudioFocus()
         _player1?.release(); _player1 = null

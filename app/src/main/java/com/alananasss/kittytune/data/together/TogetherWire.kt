@@ -1,6 +1,7 @@
 package com.alananasss.kittytune.data.together
 
 import com.alananasss.kittytune.domain.Track
+import com.alananasss.kittytune.data.LocalMediaRepository
 import com.alananasss.kittytune.domain.User
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -28,11 +29,25 @@ internal object TogetherWire {
     // Topic and key derivations are pure functions of the code, and a message is sent every few
     // seconds per playlist: both are cached per code, bounded by how many playlists are followed.
     private val topicCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val snapPrefixCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val keyCache = java.util.concurrent.ConcurrentHashMap<String, SecretKeySpec>()
 
     fun topicFor(code: String): String = topicCache.computeIfAbsent(normalizeCode(code)) {
         "kittytune/together/" + sha256Hex("topic:" + it).take(32)
     }
+
+    private fun snapshotPrefixFor(code: String): String = snapPrefixCache.computeIfAbsent(normalizeCode(code)) {
+        "kittytune/together/snap/" + sha256Hex("snap:" + it).take(32)
+    }
+
+    fun stateSnapshotTopicFor(code: String): String = snapshotPrefixFor(code) + "/state"
+
+    fun queueSnapshotTopicFor(code: String): String = snapshotPrefixFor(code) + "/queue"
+
+    fun playlistSnapshotTopicFor(code: String): String =
+        "kittytune/together/snap/" + sha256Hex("snap:" + normalizeCode(code)).take(32) + "/playlist"
+
+    fun snapshotWildcardTopicFor(code: String): String = snapshotPrefixFor(code) + "/#"
 
     fun seal(code: String, message: TogetherMessage): ByteArray {
         val json = gson.toJson(message.toJson()).toByteArray(Charsets.UTF_8)
@@ -88,6 +103,8 @@ data class SharedTrack(
     val userId: Long,
     val username: String?,
 ) {
+    internal val isLocalOnly: Boolean get() = isLocalOnly(id, source)
+
     fun toTrack(): Track = Track(
         id = id,
         title = title,
@@ -99,27 +116,49 @@ data class SharedTrack(
     )
 
     companion object {
-        fun of(track: Track) = SharedTrack(
-            id = track.id,
-            title = track.title,
-            artist = track.displayArtist.ifBlank { track.user?.username.orEmpty() },
-            artworkUrl = track.fullResArtwork,
-            durationMs = track.durationMs,
-            permalinkUrl = track.permalinkUrl,
-            source = track.source,
-            userId = track.user?.id ?: 0L,
-            username = track.user?.username,
-        )
+        fun of(track: Track): SharedTrack {
+            val local = isLocalOnly(track.id, track.source)
+            return SharedTrack(
+                id = track.id,
+                title = track.title,
+                artist = track.displayArtist.ifBlank { track.user?.username.orEmpty() },
+                artworkUrl = if (local) null else track.catalogArtwork,
+                // Go+ tracks report the 30 s preview as their duration; the room plays (and shows) the whole song.
+                durationMs = track.fullDuration?.takeIf { it > 0L } ?: track.durationMs,
+                permalinkUrl = if (local) null else track.permalinkUrl,
+                source = if (local) "local" else track.source,
+                userId = track.user?.id ?: 0L,
+                username = track.user?.username,
+            )
+        }
+
+        private fun isLocalOnly(id: Long, source: String?): Boolean =
+            source == "local" ||
+                ((source == null || source == "soundcloud") && LocalMediaRepository.isLocalTrack(id))
     }
 }
+
+/** Active listener metadata embedded in [TogetherMessage.State] so newcomers see everyone on the first packet. */
+data class SharedListener(
+    val id: String,
+    val name: String,
+    val avatarUrl: String? = null,
+)
 
 /** One message between the members of a shared playlist. Every one says who sent it and when. */
 sealed interface TogetherMessage {
     val from: String
     val sentAt: Long
 
-    /** "I am here", every few seconds, with whether this member is listening along. */
-    data class Hello(override val from: String, override val sentAt: Long, val name: String, val isListening: Boolean) : TogetherMessage
+    /** Presence update. [isJoining] marks entry into the room and is absent on older clients. */
+    data class Hello(
+        override val from: String,
+        override val sentAt: Long,
+        val name: String,
+        val isListening: Boolean,
+        val avatarUrl: String? = null,
+        val isJoining: Boolean? = null,
+    ) : TogetherMessage
 
     /** Leaving, so the others need not wait for the presence to time out. */
     data class Bye(override val from: String, override val sentAt: Long) : TogetherMessage
@@ -133,6 +172,10 @@ sealed interface TogetherMessage {
         val isPlaying: Boolean,
         val automix: Boolean,
         val queueVersion: Int,
+        val hostLocked: Boolean = false,
+        val hostName: String? = null,
+        val hostAvatarUrl: String? = null,
+        val listeners: List<SharedListener>? = null,
     ) : TogetherMessage
 
     /** The host's queue from the song playing on, and the playlist's own tracks. */
@@ -141,17 +184,43 @@ sealed interface TogetherMessage {
     /** A newcomer asking the host for everything. */
     data class SyncRequest(override val from: String, override val sentAt: Long) : TogetherMessage
 
+    /** Persistent shared playlist, independent of the current host's live queue. */
+    data class Playlist(
+        override val from: String,
+        override val sentAt: Long,
+        val tracks: List<SharedTrack>,
+        val name: String,
+    ) : TogetherMessage
+
     /** "Play this next": the host puts it after the song playing, after the ones asked for before it. */
     data class PlayNext(override val from: String, override val sentAt: Long, val track: SharedTrack, val byName: String) : TogetherMessage
+
+    data class PlayNextBatch(
+        override val from: String,
+        override val sentAt: Long,
+        val tracks: List<SharedTrack>,
+        val byName: String,
+    ) : TogetherMessage
 
     /** "Add this to the playlist": for the host to accept, listen to, or turn down. */
     data class Suggest(override val from: String, override val sentAt: Long, val track: SharedTrack, val byName: String) : TogetherMessage
 
     /** The host's answer to a suggestion, so everyone's list of suggestions agrees. */
-    data class SuggestionDone(override val from: String, override val sentAt: Long, val trackId: Long) : TogetherMessage
+    data class SuggestionDone(
+        override val from: String,
+        override val sentAt: Long,
+        val trackId: Long,
+        val forQueue: Boolean? = null,
+    ) : TogetherMessage
 
     /** Pause, play or seek, asked for by anyone; the host applies it and everyone follows the host. */
     data class Control(override val from: String, override val sentAt: Long, val action: String, val positionMs: Long) : TogetherMessage
+
+    data class Reaction(
+        override val from: String,
+        override val sentAt: Long,
+        val reactionId: String?,
+    ) : TogetherMessage
 
     /** Taking over as host. The earliest claim wins, ties by member id. */
     data class ClaimHost(override val from: String, override val sentAt: Long) : TogetherMessage
@@ -170,11 +239,14 @@ sealed interface TogetherMessage {
             "Bye" to Bye::class.java,
             "State" to State::class.java,
             "Queue" to Queue::class.java,
+            "Playlist" to Playlist::class.java,
             "SyncRequest" to SyncRequest::class.java,
             "PlayNext" to PlayNext::class.java,
+            "PlayNextBatch" to PlayNextBatch::class.java,
             "Suggest" to Suggest::class.java,
             "SuggestionDone" to SuggestionDone::class.java,
             "Control" to Control::class.java,
+            "Reaction" to Reaction::class.java,
             "ClaimHost" to ClaimHost::class.java,
         )
 
@@ -190,3 +262,10 @@ sealed interface TogetherMessage {
         const val CONTROL_PREVIOUS = "previous"
     }
 }
+
+/** These changes can be processed again safely if MQTT retries their delivery. */
+internal val TogetherMessage.deliveryQos: Int
+    get() = when (this) {
+        is TogetherMessage.Bye, is TogetherMessage.Playlist -> 1
+        else -> 0
+    }

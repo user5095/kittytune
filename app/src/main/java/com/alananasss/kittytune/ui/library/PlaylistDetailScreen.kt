@@ -75,6 +75,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -160,7 +161,8 @@ fun PlaylistDetailScreen(
     val prefs = remember { com.alananasss.kittytune.data.local.PlayerPreferences(context) }
     val showTotalDuration by prefs.getShowPlaylistTotalDurationFlow().collectAsState(initial = prefs.getShowPlaylistTotalDuration())
     val trackRemovalMethod by prefs.getTrackRemovalMethodFlow().collectAsState(initial = prefs.getTrackRemovalMethod())
-    val isSwipeRemovalEnabled = trackRemovalMethod == com.alananasss.kittytune.data.local.TrackRemovalMethod.SWIPE_AND_MENU
+    val isSwipeRemovalEnabled = trackRemovalMethod.isSwipeEnabled
+    val isTrackRemovalAllowed = trackRemovalMethod.isRemovalAllowed
     val storageTrigger by DownloadManager.storageTrigger.collectAsState()
     val isYoutubeRadio = playlistId.startsWith("yt_radio:")
     val isGuest = remember { TokenManager(context).isGuestMode() }
@@ -374,6 +376,7 @@ fun PlaylistDetailScreen(
     var showPlaylistOptionsSheet by remember { mutableStateOf(false) }
     var showPlaylistDetailsSheet by remember { mutableStateOf(false) }
     var showPlaylistSortSheet by remember { mutableStateOf(false) }
+    var showTrackRemovalDialog by remember { mutableStateOf(false) }
 
     var playlistPermalinkUrl by remember { mutableStateOf<String?>(null) }
 
@@ -2854,21 +2857,23 @@ fun PlaylistDetailScreen(
                                         }
 
                                         val onRemoveAction: () -> Unit = {
-                                            when {
-                                                playlistId == "likes" -> {
-                                                    LikeRepository.removeLike(track.id)
-                                                }
-                                                playlistId == "downloads" -> {
-                                                    tracks.removeAll { it.id == track.id }
-                                                    DownloadManager.deleteTrack(track.id)
-                                                }
-                                                else -> {
-                                                    tracks.removeAll { it.id == track.id }
-                                                    DownloadManager.removeTrackFromPlaylist(
-                                                        playlistId = stableId,
-                                                        trackId = track.id,
-                                                        syncToCloud = isUserCreated && !isDownloadedView && currentIdLong > 0
-                                                    )
+                                            if (isTrackRemovalAllowed) {
+                                                when {
+                                                    playlistId == "likes" -> {
+                                                        LikeRepository.removeLike(track.id)
+                                                    }
+                                                    playlistId == "downloads" -> {
+                                                        tracks.removeAll { it.id == track.id }
+                                                        DownloadManager.deleteTrack(track.id)
+                                                    }
+                                                    else -> {
+                                                        tracks.removeAll { it.id == track.id }
+                                                        DownloadManager.removeTrackFromPlaylist(
+                                                            playlistId = stableId,
+                                                            trackId = track.id,
+                                                            syncToCloud = isUserCreated && !isDownloadedView && currentIdLong > 0
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -2889,23 +2894,6 @@ fun PlaylistDetailScreen(
                                                 val backgroundColor =
                                                     if (isDragging) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent
 
-                                                // ── Separating drag and swipe gestures ─────────────
-                                                // Swipe-to-dismiss (enabled by default) and the row's long press
-                                                // competed for the gesture: the horizontal swipe
-                                                // detector claimed the movement at the first touch-slop — even BEFORE
-                                                // the long-press timer fired, and drag only worked with a perfectly
-                                                // motionless finger. Now:
-                                                //  • swipe enabled  → drag only via the grip icon
-                                                //    (instant draggableHandle, no long press);
-                                                //  • swipe disabled  → long press anywhere in the row.
-                                                val rowDragModifier = Modifier.longPressDraggableHandle(
-                                                    onDragStarted = {
-                                                        view.performAppHaptic(HapticFeedbackConstants.LONG_PRESS)
-                                                    },
-                                                    onDragStopped = {
-                                                        view.performAppHaptic(HapticFeedbackConstants.GESTURE_END)
-                                                    }
-                                                )
                                                 val gripHandleModifier = Modifier.draggableHandle(
                                                     onDragStarted = {
                                                         view.performAppHaptic(HapticFeedbackConstants.LONG_PRESS)
@@ -2946,7 +2934,6 @@ fun PlaylistDetailScreen(
                                                                 scaleY = scale
                                                                 shadowElevation = elevation.toPx()
                                                             },
-                                                        dragModifier = rowDragModifier,
                                                         handleModifier = gripHandleModifier,
                                                         onClick = hapticAction(HapticKind.UI) {
                                                             if (!isDragging) {
@@ -3111,6 +3098,7 @@ fun PlaylistDetailScreen(
                                 }
                                 IconButton(
                                     onClick = hapticAction(HapticKind.UI) { showPlaylistOptionsSheet = true },
+                                    modifier = Modifier.testTag("playlist-options-button"),
                                     shapes = IconButtonDefaults.shapes(),
                                     colors = IconButtonDefaults.iconButtonColors(
                                         containerColor = Color.Black.copy(alpha = 0.3f),
@@ -3208,12 +3196,29 @@ fun PlaylistDetailScreen(
                         showPlaylistOptionsSheet = false
                         showPlaylistDetailsSheet = true
                     },
+                    canRemoveTracks = isUserCreated || isDownloadedView || playlistId == "downloads" || playlistId == "likes",
+                    trackRemovalMethod = trackRemovalMethod,
+                    onTrackRemovalClick = {
+                        showPlaylistOptionsSheet = false
+                        showTrackRemovalDialog = true
+                    },
                     onDeleteClick = {
                         showPlaylistOptionsSheet = false
                         showDeleteDialog = true
                     }
                 )
             }
+        }
+
+        if (showTrackRemovalDialog) {
+            com.alananasss.kittytune.ui.common.TrackRemovalMethodDialog(
+                selectedMethod = trackRemovalMethod,
+                onMethodSelected = { method ->
+                    prefs.setTrackRemovalMethod(method)
+                    showTrackRemovalDialog = false
+                },
+                onDismissRequest = { showTrackRemovalDialog = false }
+            )
         }
 
         if (showPlaylistDetailsSheet) {
@@ -3310,7 +3315,13 @@ fun PlaylistSquareCard(playlist: Playlist, onClick: () -> Unit) {
     }
 }
 
-data class DockOptionItem(val icon: ImageVector, val text: String, val onClick: () -> Unit)
+data class DockOptionItem(
+    val icon: ImageVector,
+    val text: String,
+    val subtitle: String? = null,
+    val tint: Color? = null,
+    val onClick: () -> Unit
+)
 
 @Composable
 fun PlaylistOptionsSheet(
@@ -3331,6 +3342,9 @@ fun PlaylistOptionsSheet(
     isAlbum: Boolean = false,
     onSharingToggle: (String) -> Unit = {},
     onDetailsClick: () -> Unit = {},
+    canRemoveTracks: Boolean = false,
+    trackRemovalMethod: com.alananasss.kittytune.data.local.TrackRemovalMethod = com.alananasss.kittytune.data.local.TrackRemovalMethod.SWIPE_AND_MENU,
+    onTrackRemovalClick: () -> Unit = {},
     onDeleteClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -3403,7 +3417,9 @@ fun PlaylistOptionsSheet(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        val items = remember(isLocal, playlistId, isYoutubeRadio, isUserOwned, playlistSharing, onDeleteClick, isAlbum, tracks) {
+        val primaryColor = MaterialTheme.colorScheme.primary
+        val togetherCode by com.alananasss.kittytune.data.together.Together.active.collectAsState()
+        val items = remember(isLocal, playlistId, isYoutubeRadio, isUserOwned, playlistSharing, onDeleteClick, isAlbum, tracks, canRemoveTracks, trackRemovalMethod, primaryColor, togetherCode) {
             mutableListOf(
                 DockOptionItem(
                     Icons.Rounded.PlayArrow,
@@ -3433,6 +3449,12 @@ fun PlaylistOptionsSheet(
                 }
 
                 if (tracks.isNotEmpty()) {
+                    togetherCode?.let { code ->
+                        add(DockOptionItem(Icons.Rounded.Groups, context.getString(R.string.together_propose_playlist)) {
+                            com.alananasss.kittytune.data.together.Together.proposePlaylist(code, tracks)
+                            onDismiss()
+                        })
+                    }
                     add(
                         DockOptionItem(
                             Icons.Rounded.SportsEsports,
@@ -3491,6 +3513,17 @@ fun PlaylistOptionsSheet(
                         }
                     ))
                 }
+                if (canRemoveTracks) {
+                    add(
+                        DockOptionItem(
+                            icon = com.alananasss.kittytune.ui.common.trackRemovalMethodIcon(trackRemovalMethod),
+                            text = context.getString(R.string.menu_track_removal),
+                            subtitle = context.getString(trackRemovalMethod.titleRes),
+                            tint = if (trackRemovalMethod != com.alananasss.kittytune.data.local.TrackRemovalMethod.SWIPE_AND_MENU) primaryColor else null,
+                            onClick = { onTrackRemovalClick() }
+                        )
+                    )
+                }
                 if (onDeleteClick != null && playlistId != 0L && !isYoutubeRadio && playlistId != DownloadManager.LIKES_BATCH_ID) {
                     add(
                         DockOptionItem(
@@ -3510,20 +3543,32 @@ fun PlaylistOptionsSheet(
             columns = GridCells.Fixed(3),
             verticalArrangement = Arrangement.spacedBy(24.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(bottom = 24.dp)
+            modifier = Modifier.padding(bottom = 24.dp).testTag("playlist-options-grid"),
         ) {
             items(items) { item ->
+                val itemTint = item.tint ?: MaterialTheme.colorScheme.onSurface
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.hapticClickable { item.onClick() }) {
-                    Icon(item.icon, null, modifier = Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurface)
+                    Icon(item.icon, null, modifier = Modifier.size(32.dp), tint = itemTint)
                     Spacer(Modifier.height(8.dp))
                     Text(
                         item.text,
                         style = MaterialTheme.typography.labelMedium,
                         textAlign = TextAlign.Center,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = itemTint
                     )
+                    if (!item.subtitle.isNullOrBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            item.subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            textAlign = TextAlign.Center,
+                            color = item.tint?.copy(alpha = 0.85f) ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
             if ((!isLocal || isFullyDownloaded) && tracks.isNotEmpty() && !isYoutubeRadio) {
@@ -3604,9 +3649,7 @@ fun TrackListItem(
     isVerifiedMatch: Boolean = false,
     showLikeIndicator: Boolean = true,
     horizontalPadding: Dp = 8.dp,
-    /** Full-row drag handle (long-press) — applied to the row root. */
-    dragModifier: Modifier = Modifier,
-    /** Grip-icon handle (instant drag) — applied to the icon only. */
+    /** Drag gesture applied only to the reorder handle. */
     handleModifier: Modifier = Modifier,
     /** Mix-mode badge ("124 BPM • 8A"), or null to hide it. Coloured by harmonic fit. */
     mixBadge: MixBadgeUi? = null,
@@ -3642,169 +3685,154 @@ fun TrackListItem(
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = Color.Transparent,
-        modifier = modifier
-            // The drag handle (long-press-then-drag) covers the WHOLE row when the caller
-            // passes one; the grip icon below is then a purely visual affordance. Without
-            // this the long press belonged to combinedClickable only and the row never
-            // started dragging.
-            .then(dragModifier)
-            .padding(horizontal = horizontalPadding)
-            .clip(RoundedCornerShape(16.dp))
-            .then(
-                if (dragModifier != Modifier) {
-                    // Row with a drag handle: a PLAIN clickable without a long-press detector.
-                    // combinedClickable always had its own long-press handler —
-                    // even with an empty callback — and the two detectors competed for the gesture:
-                    // the haptic fired but the drag never started. Now the long
-                    // press belongs entirely to the drag handle.
-                    Modifier.clickable(
-                        onClick = {
-                            view.performAppHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
-                            onClick()
-                        }
-                    )
-                } else {
-                    Modifier.combinedClickable(
+        modifier = modifier.padding(horizontal = horizontalPadding)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().height(88.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Keep the track body and drag handle as siblings so a touch on the handle
+            // never reaches the body's long-press detector.
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .combinedClickable(
                         onClick = {
                             view.performAppHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
                             onClick()
                         },
                         onLongClick = {
                             view.performAppHaptic(HapticFeedbackConstants.LONG_PRESS)
-                            if (onLongClick != null) onLongClick() else onOptionClick()
+                            (onLongClick ?: onOptionClick)()
                         }
                     )
-                }
-            )
-    ) {
-        Row(
-            modifier = Modifier
-                .padding(horizontal = 8.dp, vertical = 8.dp)
-                .height(72.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                val art = track.thumbnailUrl
-                val imageModel: Any = remember(art) {
-                    if (art.startsWith("/")) File(art) else art
-                }
-                AsyncImage(
-                    model = imageModel,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .alpha(if (isDownloading) 0.3f else 1f),
-                    contentScale = ContentScale.Crop
-                )
-                if (isDownloading) CircularWavyProgressIndicator(
-                    progress = { downloadProgress / 100f },
-                    modifier = Modifier.size(28.dp),
-                    color = Color.White,
-                    trackColor = Color.White.copy(alpha = 0.3f)
-                )
+                    .padding(start = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    val art = track.thumbnailUrl
+                    val imageModel: Any = remember(art) {
+                        if (art.startsWith("/")) File(art) else art
+                    }
+                    AsyncImage(
+                        model = imageModel,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .alpha(if (isDownloading) 0.3f else 1f),
+                        contentScale = ContentScale.Crop
+                    )
+                    if (isDownloading) CircularWavyProgressIndicator(
+                        progress = { downloadProgress / 100f },
+                        modifier = Modifier.size(28.dp),
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.3f)
+                    )
 
-                if (isCurrent && !isDownloading) {
-                    Box(
-                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = stringResource(R.string.player_playing_now),
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
+                    if (isCurrent && !isDownloading) {
+                        Box(
+                            modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = stringResource(R.string.player_playing_now),
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                 }
-            }
-            Spacer(Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = track.title ?: stringResource(R.string.untitled_track),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontWeight = titleWeight,
-                        color = titleColor,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (track.isGoPlus) {
-                        Spacer(Modifier.width(6.dp))
-                        com.alananasss.kittytune.ui.common.GoPlusBadge(compact = true)
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (isDownloaded && !isDownloading) {
-                        Icon(
-                            Icons.Rounded.DownloadDone,
-                            stringResource(R.string.btn_downloaded),
-                            modifier = Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    Text(
-                        text = track.displayArtist.ifBlank { stringResource(R.string.unknown_artist) },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (isVerifiedMatch) {
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            Icons.Rounded.Verified,
-                            stringResource(R.string.search_verified_track),
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    } else if (showVerifiedBadge && track.user?.verified == true) {
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            Icons.Rounded.Verified,
-                            null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                    if (showLikeIndicator && isTrackLiked) {
-                        Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "·",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = track.title ?: stringResource(R.string.untitled_track),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = titleWeight,
+                            color = titleColor,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Rounded.Favorite,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(12.dp)
-                        )
+                        if (track.isGoPlus) {
+                            Spacer(Modifier.width(6.dp))
+                            com.alananasss.kittytune.ui.common.GoPlusBadge(compact = true)
+                        }
                     }
-                    if (!socialLikers.isNullOrEmpty()) {
-                        Spacer(Modifier.width(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isDownloaded && !isDownloading) {
+                            Icon(
+                                Icons.Rounded.DownloadDone,
+                                stringResource(R.string.btn_downloaded),
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
                         Text(
-                            text = "·",
+                            text = track.displayArtist.ifBlank { stringResource(R.string.unknown_artist) },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        Spacer(Modifier.width(4.dp))
-                        MiniSocialProofAvatars(likers = socialLikers)
+                        if (isVerifiedMatch) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.Rounded.Verified,
+                                stringResource(R.string.search_verified_track),
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        } else if (showVerifiedBadge && track.user?.verified == true) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.Rounded.Verified,
+                                null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        if (showLikeIndicator && isTrackLiked) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "·",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Favorite,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        if (!socialLikers.isNullOrEmpty()) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "·",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            MiniSocialProofAvatars(likers = socialLikers)
+                        }
                     }
                 }
+                // Mix-mode metadata, to the right of the title: tempo on top, the Camelot wheel
+                // badge plus the track's duration underneath — the Spotify-Mix row layout.
+                if (mixBadge != null) {
+                    Spacer(Modifier.width(8.dp))
+                    MixTrackMetaColumn(badge = mixBadge)
+                }
             }
-            // Mix-mode metadata, to the right of the title: tempo on top, the Camelot wheel
-            // badge plus the track's duration underneath — the Spotify-Mix row layout.
-            if (mixBadge != null) {
-                Spacer(Modifier.width(8.dp))
-                MixTrackMetaColumn(badge = mixBadge)
-            }
-            if (dragModifier != Modifier || handleModifier != Modifier) {
+            if (handleModifier != Modifier) {
                 Icon(
                     imageVector = Icons.Rounded.DragHandle,
                     contentDescription = stringResource(R.string.desc_move),
@@ -3826,6 +3854,7 @@ fun TrackListItem(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            Spacer(Modifier.width(8.dp))
         }
     }
 }

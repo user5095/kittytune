@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.*
 import com.alananasss.kittytune.ui.icons.Icon
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -158,7 +159,9 @@ private const val AYU_BACK_KEEP_ALIVE_MS = 450
 fun MainScreen(
     shouldOpenSearch: Boolean = false,
     initialSearchQuery: String? = null,
-    onSearchHandled: () -> Unit = {}
+    onSearchHandled: () -> Unit = {},
+    pendingTogetherCode: String? = null,
+    onTogetherHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -314,6 +317,16 @@ fun MainScreen(
         }
     }
 
+    var invitePromptCode by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pendingTogetherCode, currentDestination) {
+        val code = pendingTogetherCode
+        if (!code.isNullOrBlank() && currentDestination != null && currentDestination.route != Screen.Welcome.route) {
+            invitePromptCode = code
+            onTogetherHandled()
+        }
+    }
+
     LaunchedEffect(allAchievementsUnlocked) {
         if (allAchievementsUnlocked) {
             showCompletionScreen = true
@@ -349,6 +362,8 @@ fun MainScreen(
             playerViewModel.isPlayerExpanded = false
             when {
                 destinationId == "expanded_queue" -> navController.navigate("expanded_queue")
+                destinationId == "together" -> navController.navigate("together")
+                destinationId.startsWith("together:") -> navController.navigate("together_room/${destinationId.removePrefix("together:")}")
                 destinationId == "your_mix" || destinationId == "my_wave" || destinationId == "home" -> navController.navigate(Screen.Home.route)
                 destinationId == "charts" -> navController.navigate("charts")
                 destinationId == "history" -> navController.navigate("history")
@@ -563,7 +578,7 @@ fun MainScreen(
             },
             contentWindowInsets = WindowInsets(0, 0, 0, 0)
         ) { _ ->
-            val allTabKeys = listOf("home", "search", "genres", "library", "queue")
+            val allTabKeys = listOf("home", "feed", "search", "genres", "library", "queue")
             val bottomNavItemsKeys by prefs.bottomMenuItemsFlow().collectAsState(initial = prefs.getBottomMenuItems())
             val bottomNavOrder by prefs.bottomMenuOrderFlow().collectAsState(initial = prefs.getBottomMenuOrder())
 
@@ -575,6 +590,7 @@ fun MainScreen(
             val tabs = orderedTabKeys.mapNotNull { key ->
                 val screen = when (key) {
                     "home" -> Screen.Home
+                    "feed" -> Screen.Feed
                     "search" -> Screen.Search
                     "genres" -> Screen.Explore
                     "library" -> Screen.Library
@@ -594,6 +610,7 @@ fun MainScreen(
                 orderedTabKeys.mapNotNull { key ->
                     when (key) {
                         "home" -> Screen.Home.route
+                        "feed" -> Screen.Feed.route
                         "genres" -> Screen.Explore.route
                         "library" -> Screen.Library.route
                         "queue" -> Screen.Queue.route
@@ -891,6 +908,7 @@ fun MainScreen(
                                     id == "listening_stats" -> navController.navigate("listening_stats")
                                     id == "charts" -> navController.navigate("charts")
                                     id == "together" -> navController.navigate("together")
+                                    id.startsWith("together_invite/") -> invitePromptCode = id.substringAfter('/')
                                     id == "genres" -> navController.navigate("genres")
                                     id == "new_releases" -> navController.navigate("new_releases")
                                     id == "history" || id == Screen.History.route -> navController.navigate(Screen.History.route)
@@ -1032,6 +1050,11 @@ fun MainScreen(
                             )
                         }
 
+                        // The feed as a first-class tab: SoundCloud-style vertical previews.
+                        clippedComposable(Screen.Feed.route) {
+                            com.alananasss.kittytune.ui.feed.FeedScreen(playerViewModel = playerViewModel)
+                        }
+
                         clippedComposable("genres") {
                             GenresScreen(
                                 onBackClick = { navController.popBackStack() },
@@ -1093,7 +1116,8 @@ fun MainScreen(
                         clippedComposable("together") {
                             com.alananasss.kittytune.ui.together.TogetherHomeScreen(
                                 onBack = { navController.popBackStack() },
-                                onOpen = { code -> navController.navigate("together_room/$code") }
+                                onOpen = { code -> navController.navigate("together_room/$code") },
+                                playerViewModel = playerViewModel,
                             )
                         }
 
@@ -2124,12 +2148,17 @@ fun MainScreen(
                     // The classic mini player is now the full width of the content area, with the same
                     // gestures as on the phone: a horizontal swipe dismisses it (with an "Undo"
                     // button) or switches the track — per the "Mini player swipe" setting.
+                    // The mini player is always hidden on the feed tab.
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = showTabletLeftRail && isMiniPlayerVisible && !showTabletSidePlayer && showBottomUi,
+                        visible = showTabletLeftRail && isMiniPlayerVisible && !showTabletSidePlayer && showBottomUi &&
+                                selectedRoute != Screen.Feed.route,
                         enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                         exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
                     ) {
                         val miniPlayerStyle by prefs.miniPlayerStyleFlow().collectAsState(initial = prefs.getMiniPlayerStyle())
+                        val miniPlayerShowCover by prefs.miniPlayerClassicShowCoverFlow().collectAsState(initial = prefs.getMiniPlayerClassicShowCover())
+                        val miniPlayerCoverAsBackground by prefs.miniPlayerClassicCoverAsBackgroundFlow().collectAsState(initial = prefs.getMiniPlayerClassicCoverAsBackground())
+                        val miniPlayerProgressFill by prefs.miniPlayerClassicProgressFillFlow().collectAsState(initial = prefs.getMiniPlayerClassicProgressFill())
                         val miniSwipeAction by prefs.miniPlayerSwipeActionFlow().collectAsState(initial = prefs.getMiniPlayerSwipeAction())
                         val miniConfiguration = LocalConfiguration.current
                         val miniHaptics = LocalHapticFeedback.current
@@ -2162,13 +2191,11 @@ fun MainScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             } else {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    tonalElevation = 4.dp,
-                                    shadowElevation = 6.dp,
+                                val miniProgress = com.alananasss.kittytune.ui.navigation.rememberDockProgress(playerViewModel)
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .shadow(6.dp, RoundedCornerShape(16.dp))
                                         .graphicsLayer {
                                             translationX = miniOffset.value
                                             alpha = if (miniSwipeAction == MiniPlayerSwipeAction.DISMISS) {
@@ -2181,55 +2208,17 @@ fun MainScreen(
                                             enabled = true,
                                             handler = miniDismissGestureHandler
                                         )
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .clickable(onClick = openMiniPlayer)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AsyncImage(
-                                            model = playerViewModel.uiCurrentTrack?.thumbnailUrl,
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(44.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = playerViewModel.uiCurrentTrack?.title ?: "",
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = playerViewModel.uiCurrentTrack?.displayArtist ?: "",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        IconButton(onClick = { playerViewModel.togglePlayPause() }) {
-                                            Icon(
-                                                imageVector = if (playerViewModel.uiIsPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                                contentDescription = "Play/Pause",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(28.dp)
-                                            )
-                                        }
-                                        IconButton(onClick = { playerViewModel.requestSkipNext() }) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.SkipNext,
-                                                contentDescription = "Next",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(24.dp)
-                                            )
-                                        }
-                                    }
+                                    com.alananasss.kittytune.ui.player.ClassicMiniPlayerContent(
+                                        viewModel = playerViewModel,
+                                        showCover = miniPlayerShowCover,
+                                        coverAsBackground = miniPlayerCoverAsBackground,
+                                        progressFill = miniPlayerProgressFill,
+                                        onClick = openMiniPlayer,
+                                        progress = miniProgress,
+                                        showSkip = true,
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
                                 }
                             }
                         }
@@ -2364,6 +2353,17 @@ fun MainScreen(
             )
         }
 
+        if (playerViewModel.showLiveListenSheet) {
+            com.alananasss.kittytune.ui.together.LiveListenSheet(
+                playerViewModel = playerViewModel,
+                onOpenRoom = { roomCode ->
+                    playerViewModel.isPlayerExpanded = false
+                    navController.navigate("together_room/$roomCode")
+                },
+                onDismissRequest = { playerViewModel.showLiveListenSheet = false }
+            )
+        }
+
         playerViewModel.shareCardTrack?.let { cardTrack ->
             com.alananasss.kittytune.ui.share.ShareCardSheet(
                 artwork = playerViewModel.shareCardArtwork,
@@ -2460,13 +2460,41 @@ fun MainScreen(
             UltimateCompletionOverlay(onDismiss = { showCompletionScreen = false })
         }
 
+        // One-time "what's new" carousel for people who updated (not fresh installs). It goes first;
+        // the pet announcement, when someone is due both, waits until it is closed.
+        var showWhatsNew by remember {
+            mutableStateOf(com.alananasss.kittytune.ui.common.WhatsNew.shouldShow(context, prefs.isSetupCompleted()))
+        }
+        // Someone who opened the app from a Together invite (the website's "Open in KittyTune", a shared
+        // link) came to listen: the announcements wait for a later launch instead of covering the room.
+        var openedFromTogetherLink by remember { mutableStateOf(pendingTogetherCode != null) }
+        LaunchedEffect(pendingTogetherCode) { if (pendingTogetherCode != null) openedFromTogetherLink = true }
+        val petRoute = navController.currentDestination?.route
+        val announcementBlocked = petRoute == Screen.Welcome.route || petRoute == Screen.Login.route ||
+            updateStatus == UpdateStatus.AVAILABLE || updateStatus == UpdateStatus.DOWNLOADING ||
+            openedFromTogetherLink || invitePromptCode != null || petRoute?.startsWith("together_room") == true
+        if (showWhatsNew && !announcementBlocked) {
+            com.alananasss.kittytune.ui.common.WhatsNewSheet(
+                onDone = {
+                    com.alananasss.kittytune.ui.common.WhatsNew.markSeen(context)
+                    showWhatsNew = false
+                },
+                onAction = { action ->
+                    com.alananasss.kittytune.ui.common.WhatsNew.markSeen(context)
+                    showWhatsNew = false
+                    when (action) {
+                        com.alananasss.kittytune.ui.common.WhatsNewAction.TOGETHER -> navController.navigate("together")
+                        com.alananasss.kittytune.ui.common.WhatsNewAction.DISCORD -> navController.navigate("discord_settings")
+                    }
+                }
+            )
+        }
+
         // One-time "new: kitty pet" announcement for people who updated (not fresh installs).
         var showPetAnnouncement by remember {
             mutableStateOf(com.alananasss.kittytune.ui.widget.pet.PetConfig.shouldAnnounce(context, prefs.isSetupCompleted()))
         }
-        val petRoute = navController.currentDestination?.route
-        val petAnnouncementBlocked = petRoute == Screen.Welcome.route || petRoute == Screen.Login.route ||
-            petRoute == "pet_settings" || updateStatus == UpdateStatus.AVAILABLE || updateStatus == UpdateStatus.DOWNLOADING
+        val petAnnouncementBlocked = announcementBlocked || showWhatsNew || petRoute == "pet_settings"
         if (showPetAnnouncement && !petAnnouncementBlocked) {
             com.alananasss.kittytune.ui.profile.pet.PetAnnouncementSheet(
                 onAdopt = {
@@ -2609,6 +2637,32 @@ fun MainScreen(
             animatingNotification?.let {
                 AchievementPopup(notification = it)
             }
+        }
+
+        com.alananasss.kittytune.ui.together.TogetherReactionOverlay(Modifier.zIndex(1f))
+
+        invitePromptCode?.let { promptCode ->
+            com.alananasss.kittytune.ui.together.TogetherInviteSheet(
+                code = promptCode,
+                onJoinAndListen = { code, nickname ->
+                    com.alananasss.kittytune.data.together.Together.joinAndListen(code, nickname)?.let { joined ->
+                        invitePromptCode = null
+                        playerViewModel.isPlayerExpanded = false
+                        navController.navigate("together_room/${joined.code}") {
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onOpenRoomOnly = { viewCode ->
+                    invitePromptCode = null
+                    playerViewModel.isPlayerExpanded = false
+                    com.alananasss.kittytune.data.together.Together.join(viewCode)
+                    navController.navigate("together_room/$viewCode") {
+                        launchSingleTop = true
+                    }
+                },
+                onDismissRequest = { invitePromptCode = null },
+            )
         }
     }
 }
