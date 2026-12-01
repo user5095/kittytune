@@ -5168,6 +5168,7 @@ private fun PlayerSlotButton(
         slot
     }
 
+    val isDownloadActive = rememberTrackDownloadActive(currentTrack?.id)
     val isSlotActive = when (effectiveSlot) {
         PlayerActionButtonSlot.LIKE -> viewModel.uiIsLiked
         PlayerActionButtonSlot.SHUFFLE -> viewModel.uiShuffleEnabled
@@ -5178,6 +5179,7 @@ private fun PlayerSlotButton(
         PlayerActionButtonSlot.HAPTICS -> viewModel.isHapticsEnabled
         PlayerActionButtonSlot.DEVICES -> com.alananasss.kittytune.data.sync.ConnectManager.selectedDevice.value != null
         PlayerActionButtonSlot.CONNECT -> com.alananasss.kittytune.data.sync.ConnectManager.selectedDevice.value != null
+        PlayerActionButtonSlot.DOWNLOAD -> isDownloadActive
         else -> false
     }
 
@@ -5197,6 +5199,7 @@ private fun PlayerSlotButton(
         PlayerActionButtonSlot.SLEEP_TIMER -> Icons.Rounded.Bedtime
         PlayerActionButtonSlot.HAPTICS -> Icons.Rounded.Vibration
         PlayerActionButtonSlot.CONNECT -> Icons.Rounded.Devices
+        PlayerActionButtonSlot.DOWNLOAD -> if (isDownloadActive) Icons.Rounded.DownloadDone else Icons.Rounded.Download
         PlayerActionButtonSlot.MORE -> Icons.Rounded.MoreVert
         PlayerActionButtonSlot.DEVICES -> Icons.Rounded.Devices
         PlayerActionButtonSlot.NONE -> null
@@ -5252,6 +5255,7 @@ private fun PlayerSlotButton(
                     PlayerActionButtonSlot.SLEEP_TIMER -> viewModel.showSleepTimerDialog = true
                     PlayerActionButtonSlot.HAPTICS -> viewModel.toggleHaptics()
                     PlayerActionButtonSlot.CONNECT, PlayerActionButtonSlot.DEVICES -> viewModel.showConnectSheet = true
+                    PlayerActionButtonSlot.DOWNLOAD -> viewModel.uiCurrentTrack?.let { viewModel.toggleDownload(it) }
                     PlayerActionButtonSlot.MORE -> {
                         viewModel.uiCurrentTrack?.let { viewModel.showTrackOptions(it, fromPlayer = true) }
                     }
@@ -5278,6 +5282,14 @@ private fun PlayerSlotButton(
     } else {
         Spacer(modifier = modifier.size(if (plainIcon) 48.dp else 42.dp))
     }
+}
+
+/** True while [trackId] is saved offline or downloading; lights up the player's Download button. */
+@Composable
+fun rememberTrackDownloadActive(trackId: Long?): Boolean {
+    val downloaded by DownloadManager.downloadedIds.collectAsState()
+    val inProgress by DownloadManager.downloadProgress.collectAsState()
+    return trackId != null && (trackId in downloaded || trackId in inProgress)
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -15003,6 +15015,21 @@ fun SoundCloudPlayerView(
                                     imageVector = if (isConnected) Icons.Rounded.CastConnected else Icons.Rounded.Devices,
                                     contentDescription = stringResource(R.string.slot_connect),
                                     tint = if (isConnected) Color(0xFFFF5500) else Color.White,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+
+                        PlayerActionButtonSlot.DOWNLOAD -> {
+                            val isDownloadActive = rememberTrackDownloadActive(pageTrack.id)
+                            IconButton(
+                                onClick = hapticAction(HapticKind.UI) { viewModel.toggleDownload(pageTrack) },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isDownloadActive) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                    contentDescription = stringResource(R.string.slot_download),
+                                    tint = if (isDownloadActive) Color(0xFFFF5500) else Color.White,
                                     modifier = Modifier.size(24.dp)
                                 )
                             }

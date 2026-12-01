@@ -3977,4 +3977,5 @@
     <string name="fx_export_open">Öffnen</string>
     <string name="fx_export_share">Teilen</string>
     <string name="fx_export_saved_to_music">Gespeichert in Musik/KittyTune Effects</string>
+    <string name="slot_download">Herunterladen</string>
 </resources>
