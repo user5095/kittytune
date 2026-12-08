@@ -13,7 +13,10 @@ import com.google.gson.Gson
 import com.google.gson.annotations.JsonAdapter
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -136,7 +139,10 @@ object ChartRepository {
                     .collection.mapNotNull { it.track }
             }
         }
+        currentCoroutineContext().ensureActive()
         tracks.filter { it.id > 0L }.distinctBy { it.id }.mapIndexed { i, t -> ChartEntry(i + 1, t) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (_: Exception) {
         emptyList()
     }
@@ -173,14 +179,15 @@ object ChartRepository {
                 return@withContext it.second
             }
             val tracks = loadCountryChart(context, country, limit)
+            ensureActive()
             if (tracks.isNotEmpty()) {
                 val stamped = System.currentTimeMillis() to tracks
                 countryCache[key] = stamped
-                runCatching {
+                try {
                     val file = chartCacheFile(context, key)
                     file.parentFile?.mkdirs()
                     file.writeText(gson.toJson(CachedChart(stamped.first, tracks)))
-                }
+                } catch (_: Throwable) {}
             }
             tracks
         }

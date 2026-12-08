@@ -67,6 +67,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -76,11 +77,17 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import coil.compose.AsyncImage
 import com.alananasss.kittytune.data.AchievementManager
+import com.alananasss.kittytune.data.discord.DiscordBrowsingPresence
+import com.alananasss.kittytune.data.discord.DiscordPresenceOption
+import com.alananasss.kittytune.data.discord.discordBrowsingPage
 import com.alananasss.kittytune.data.SessionManager
 import com.alananasss.kittytune.data.TokenManager
 import com.alananasss.kittytune.data.local.PlayerPreferences
 import com.alananasss.kittytune.data.local.StartDestination
 import com.alananasss.kittytune.ui.profile.WrappedHubScreen
+import com.alananasss.kittytune.ui.profile.AllReleasesScreen
+import com.alananasss.kittytune.ui.profile.openArtistRelease
+import com.alananasss.kittytune.ui.profile.rememberVisibleArtistReleases
 import com.alananasss.kittytune.ui.common.AchievementNotification
 import com.alananasss.kittytune.ui.common.AchievementNotificationManager
 import com.alananasss.kittytune.ui.common.AchievementPopup
@@ -165,10 +172,15 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
-    val playerViewModel: PlayerViewModel = viewModel()
+    val playerViewModel = remember { com.alananasss.kittytune.KittyTuneApp.instance.playerViewModel }
     val homeViewModel: HomeViewModel = viewModel()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
+    val settingsBackDestination = remember(navBackStackEntry) {
+        com.alananasss.kittytune.ui.profile.settingsBackDestination(
+            navController.currentBackStack.value.mapNotNull { it.destination.route },
+        )
+    }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -186,6 +198,27 @@ fun MainScreen(
     val scope = rememberCoroutineScope()
 
     val prefs = remember { PlayerPreferences(context) }
+
+    LaunchedEffect(lifecycleOwner, navController) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try {
+                snapshotFlow {
+                    val title = discordBrowsingPage(
+                        navBackStackEntry?.destination?.route,
+                        homeViewModel.isSearching,
+                        playerViewModel.showLyricsSheet,
+                        playerViewModel.showEqualizerScreen,
+                    )
+                    val query = if (title == R.string.nav_search && prefs.getDiscordPresenceOption(DiscordPresenceOption.SEARCH_QUERY)) {
+                        homeViewModel.searchQuery
+                    } else null
+                    title to query
+                }.collect { (title, query) -> DiscordBrowsingPresence.update(title, query) }
+            } finally {
+                DiscordBrowsingPresence.update(null)
+            }
+        }
+    }
 
     val tokenManager = remember { TokenManager(context) }
 
@@ -526,7 +559,8 @@ fun MainScreen(
                 currentRoute == "deezer_login" ||
                 currentRoute == "tidal_login" ||
                 currentRoute == "qobuz_login" ||
-                currentRoute.startsWith("yearly_playback") ||
+                currentRoute == "wrapped_hub" ||
+                (currentRoute.startsWith("yearly_playback") || currentRoute == "lyric_run") ||
                 currentRoute.startsWith("listening_stats") ||
                 currentRoute == "recaps" ||
                 currentRoute.startsWith("recap/") ||
@@ -780,10 +814,11 @@ fun MainScreen(
                         if (windowSizeInfo.showTabletDock && !showTabletLeftRail) 130.dp.toPx() else 150.dp.toPx()
                     }
 
+                    val closeSettings = settingsBackDestination != null && !isFullscreenOverlayVisible && !showTabletSidePlayer
                     AyuBackGestureBridge(
                         navController,
                         ayuBackState,
-                        gesturesEnabled = !playerViewModel.isPlayerExpanded && !playerViewModel.showLyricsSheet && !playerViewModel.showEqualizerScreen
+                        gesturesEnabled = !isFullscreenOverlayVisible && !closeSettings
                     )
 
                     androidx.compose.runtime.CompositionLocalProvider(
@@ -905,12 +940,14 @@ fun MainScreen(
                                         showProfileMenu = true
                                     }
                                     id == "yearly_playback" -> navController.navigate("wrapped_hub")
+                                    id == "arcade" -> com.alananasss.kittytune.ui.game.ArcadeLauncher.open()
                                     id == "listening_stats" -> navController.navigate("listening_stats")
                                     id == "charts" -> navController.navigate("charts")
                                     id == "together" -> navController.navigate("together")
                                     id.startsWith("together_invite/") -> invitePromptCode = id.substringAfter('/')
                                     id == "genres" -> navController.navigate("genres")
                                     id == "new_releases" -> navController.navigate("new_releases")
+                                    id == "artist_releases" -> navController.navigate("artist_releases")
                                     id == "history" || id == Screen.History.route -> navController.navigate(Screen.History.route)
                                     id == "recognition" -> navController.navigate("recognition")
                                     id == "recognition_history" -> navController.navigate("recognition_history")
@@ -1139,6 +1176,24 @@ fun MainScreen(
                                     navController.navigate("playlist_detail/$playlistId")
                                 },
                                 playerViewModel = playerViewModel
+                            )
+                        }
+
+                        clippedComposable("artist_releases") {
+                            val title = stringResource(R.string.home_from_your_artists)
+                            AllReleasesScreen(
+                                title = title,
+                                releases = rememberVisibleArtistReleases(homeViewModel.artistReleases),
+                                onBack = { navController.popBackStack() },
+                                onOpen = { release ->
+                                    playerViewModel.openArtistRelease(
+                                        release,
+                                        com.alananasss.kittytune.ui.player.PlaybackContext(
+                                            displayText = title,
+                                            navigationId = "artist_releases",
+                                        ),
+                                    )
+                                },
                             )
                         }
 
@@ -1525,22 +1580,33 @@ fun MainScreen(
                         }
 
                         clippedComposable(
-                            route = "yearly_playback?year={year}",
+                            route = "yearly_playback_story?year={year}&target={target}",
                             arguments = listOf(
                                 navArgument("year") {
                                     type = NavType.IntType
-                                    defaultValue = 2025
+                                    defaultValue = 2026
+                                },
+                                navArgument("target") {
+                                    type = NavType.StringType
+                                    defaultValue = "FAN"
                                 }
                             )
                         ) { backStackEntry ->
-                            val requestedYear = backStackEntry.arguments?.getInt("year") ?: 2025
+                            val requestedYear = backStackEntry.arguments?.getInt("year") ?: 2026
+                            val edition = if (backStackEntry.arguments?.getString("target") == "CREATOR") {
+                                com.alananasss.kittytune.data.yearlyplayback.YearlyPlaybackTarget.CREATOR
+                            } else {
+                                com.alananasss.kittytune.data.yearlyplayback.YearlyPlaybackTarget.FAN
+                            }
                             androidx.compose.runtime.LaunchedEffect(Unit) {
                                 if (playerViewModel.uiIsPlaying) {
                                     playerViewModel.pause()
                                 }
                             }
+                            val storyScope = rememberCoroutineScope()
                             com.alananasss.kittytune.ui.yearlyplayback.YearlyPlaybackScreen(
                                 year = requestedYear,
+                                target = edition,
                                 onClose = { navController.popBackStack() },
                                 onOpenStats = {
                                     navController.popBackStack()
@@ -1553,7 +1619,119 @@ fun MainScreen(
                                         playlistUrn.removePrefix("soundcloud:playlists:").removePrefix("spotify:playlist:")
                                     }
                                     navController.navigate("playlist_detail/$target")
+                                },
+                                onPlayTrack = { title, artist, stub ->
+                                    storyScope.launch {
+                                        val domainTrack = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            val api = com.alananasss.kittytune.data.network.RetrofitClient.create(context)
+                                            val directId = stub?.urn?.substringAfterLast(":")?.toLongOrNull()
+                                            when {
+                                                directId != null && directId > 0L -> {
+                                                    runCatching { api.getTracksByIds(directId.toString()).firstOrNull() }.getOrNull()
+                                                        ?: stub.title?.takeIf { it.isNotBlank() }?.let { t ->
+                                                            com.alananasss.kittytune.domain.Track(
+                                                                id = directId,
+                                                                title = t,
+                                                                artworkUrl = stub.artworkUrlTemplate?.replace("{size}", "t500x500"),
+                                                                durationMs = stub.fullDuration ?: 0L,
+                                                                user = com.alananasss.kittytune.domain.User(
+                                                                    id = stub.user?.urn?.substringAfterLast(":")?.toLongOrNull() ?: 0L,
+                                                                    username = stub.user?.name ?: stub.user?.username ?: artist,
+                                                                    avatarUrl = stub.user?.avatarUrl
+                                                                )
+                                                            )
+                                                        }
+                                                }
+                                                title.isNotBlank() -> {
+                                                    val q = if (artist.isNotBlank()) "$title $artist" else title
+                                                    runCatching { api.searchTracks(q, limit = 6).collection }.getOrNull()?.let { candidates ->
+                                                        candidates.firstOrNull {
+                                                            it.title.equals(title, ignoreCase = true)
+                                                        } ?: candidates.firstOrNull()
+                                                    }
+                                                }
+                                                else -> null
+                                            }
+                                        }
+                                        if (domainTrack != null) {
+                                            playerViewModel.playPlaylist(listOf(domainTrack), 0)
+                                            playerViewModel.isPlayerExpanded = true
+                                        } else {
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                context.getString(R.string.error_generic),
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                onOpenArtist = { artistName, stub ->
+                                    val directId = stub?.user?.let { u ->
+                                        val matches = u.name.equals(artistName, ignoreCase = true) ||
+                                            u.username.equals(artistName, ignoreCase = true)
+                                        if (matches) u.urn?.substringAfterLast(":")?.toLongOrNull()?.takeIf { it > 0L } else null
+                                    }
+                                    if (directId != null) {
+                                        navController.navigate("profile/$directId")
+                                    } else if (artistName.isNotBlank()) {
+                                        storyScope.launch {
+                                            val resolvedUserId = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                val api = com.alananasss.kittytune.data.network.RetrofitClient.create(context)
+                                                val users = runCatching { api.searchUsers(artistName, limit = 8).collection }.getOrNull().orEmpty()
+                                                users.firstOrNull {
+                                                    it.username.equals(artistName, ignoreCase = true) ||
+                                                        it.permalink?.equals(artistName, ignoreCase = true) == true
+                                                }?.id ?: users.firstOrNull()?.id
+                                            }
+                                            if (resolvedUserId != null && resolvedUserId > 0L) {
+                                                navController.navigate("profile/$resolvedUserId")
+                                            } else {
+                                                playerViewModel.resolveAndNavigateToArtist(artistName, null)
+                                            }
+                                        }
+                                    }
+                                },
+                                onOpenTag = { tagName ->
+                                    if (tagName.isNotBlank()) {
+                                        navController.navigate("tag/${android.net.Uri.encode(tagName)}")
+                                    }
                                 }
+                            )
+                        }
+
+                        clippedComposable("arcade") {
+                            var currentGame by remember { mutableStateOf<com.alananasss.kittytune.ui.game.GameId?>(null) }
+                            val waveTitle = stringResource(R.string.wave_title)
+                            val snakeTitle = stringResource(R.string.arcade_snake)
+                            com.alananasss.kittytune.ui.game.ArcadeScreen(
+                                current = currentGame,
+                                player = playerViewModel,
+                                onSelect = { game ->
+                                    if (game == com.alananasss.kittytune.ui.game.GameId.SNAKE) {
+                                        navController.popBackStack()
+                                        com.alananasss.kittytune.ui.game.SnakeGameLauncher.launch(
+                                            if (com.alananasss.kittytune.ui.game.SnakeGameLauncher.playMusic) {
+                                                com.alananasss.kittytune.ui.game.SnakeGameRequest(waveTitle, com.alananasss.kittytune.ui.game.SnakeGameMode.WAVE)
+                                            } else {
+                                                com.alananasss.kittytune.ui.game.SnakeGameRequest(snakeTitle, com.alananasss.kittytune.ui.game.SnakeGameMode.CLASSIC)
+                                            }
+                                        )
+                                    } else {
+                                        currentGame = game
+                                    }
+                                },
+                                onBack = { currentGame = null },
+                                onClose = { navController.popBackStack() },
+                            )
+                        }
+
+                        clippedComposable("lyric_run") {
+                            com.alananasss.kittytune.ui.game.ArcadeScreen(
+                                current = com.alananasss.kittytune.ui.game.GameId.RUNNER,
+                                player = playerViewModel,
+                                onSelect = {},
+                                onBack = { navController.popBackStack() },
+                                onClose = { navController.popBackStack() },
                             )
                         }
 
@@ -1564,8 +1742,8 @@ fun MainScreen(
                                 user = homeViewModel.userProfile,
                                 isGuest = isGuest,
                                 onBackClick = { navController.popBackStack() },
-                                onLaunchStory = { year ->
-                                    navController.navigate("yearly_playback?year=$year")
+                                onLaunchStory = { year, target ->
+                                    navController.navigate("yearly_playback_story?year=$year&target=${target.name}")
                                 },
                                 onOpenPlaylist = { playlistUrn ->
                                     val target = if (playlistUrn.startsWith("soundcloud:system-playlists:")) {
@@ -1585,8 +1763,8 @@ fun MainScreen(
                                 user = homeViewModel.userProfile,
                                 isGuest = isGuest,
                                 onBackClick = { navController.popBackStack() },
-                                onLaunchStory = { year ->
-                                    navController.navigate("yearly_playback?year=$year")
+                                onLaunchStory = { year, target ->
+                                    navController.navigate("yearly_playback_story?year=$year&target=${target.name}")
                                 },
                                 onOpenPlaylist = { playlistUrn ->
                                     val target = if (playlistUrn.startsWith("soundcloud:system-playlists:")) {
@@ -1935,6 +2113,12 @@ fun MainScreen(
                             )
                         }
 
+                        clippedComposable("telemetry_settings") {
+                            com.alananasss.kittytune.ui.profile.TelemetrySettingsScreen(
+                                onBackClick = { navController.popBackStack() }
+                            )
+                        }
+
                         clippedComposable("interface_settings") {
                             InterfaceSettingsScreen(
                                 navController = navController,
@@ -2071,6 +2255,10 @@ fun MainScreen(
                         }
 
                         }
+                    }
+                    // A multi-page settings exit reveals the original app screen on commit.
+                    BackHandler(enabled = closeSettings) {
+                        settingsBackDestination?.let { navController.popBackStack(it, inclusive = false) }
                     }
 
                 Column(
@@ -2436,6 +2624,7 @@ fun MainScreen(
                     },
                     onAchievementsClick = { navController.navigate("achievements") },
                     onListeningStatsClick = { navController.navigate("listening_stats") },
+                    onKittyPetClick = { navController.navigate("pet_settings") },
                     onYearlyPlaybackClick = { navController.navigate("wrapped_hub") },
                     onSettingsClick = { navController.navigate("settings") },
                     onLogoutClick = {
@@ -2550,6 +2739,7 @@ fun MainScreen(
         // "Eat this playlist": the snake game, asked from any playlist menu or the wave card,
         // one host above the window.
         com.alananasss.kittytune.ui.game.SnakeGameHost(playerViewModel)
+        com.alananasss.kittytune.ui.game.ArcadeHost(playerViewModel)
 
         if (playerViewModel.captchaUrl != null) {
             Dialog(

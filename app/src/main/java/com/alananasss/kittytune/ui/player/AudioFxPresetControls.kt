@@ -170,8 +170,7 @@ internal fun AudioFxPresetsSection(
             onConfirm = { name ->
                 if (viewModel.saveAudioFxPreset(name)) {
                     onDismissSaveDialog()
-                    true
-                } else false
+                }
             },
             onDismiss = onDismissSaveDialog,
         )
@@ -185,8 +184,7 @@ internal fun AudioFxPresetsSection(
             onConfirm = { newName ->
                 if (viewModel.renameAudioFxPreset(name, newName)) {
                     presetToRename = null
-                    true
-                } else false
+                }
             },
             onDismiss = { presetToRename = null },
         )
@@ -210,8 +208,8 @@ private fun AudioFxPresetCard(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
-    val container by animateColorAsState(if (isActive) scheme.secondaryContainer else scheme.surfaceContainerHigh, label = "presetContainer")
-    val content by animateColorAsState(if (isActive) scheme.onSecondaryContainer else scheme.onSurface, label = "presetContent")
+    val container = com.alananasss.kittytune.ui.theme.animatePaletteColor(isActive, scheme.secondaryContainer, scheme.surfaceContainerHigh, label = "presetContainer")
+    val content = com.alananasss.kittytune.ui.theme.animatePaletteColor(isActive, scheme.onSecondaryContainer, scheme.onSurface, label = "presetContent")
     val corner by animateDpAsState(
         if (isActive) 32.dp else 24.dp,
         spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
@@ -336,7 +334,7 @@ internal fun AudioFxPresetNameDialog(
     initialName: String,
     confirmLabel: String,
     nameError: (String) -> AudioFxPresetNameError?,
-    onConfirm: (String) -> Boolean,
+    onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var field by remember { mutableStateOf(TextFieldValue(initialName, TextRange(0, initialName.length))) }

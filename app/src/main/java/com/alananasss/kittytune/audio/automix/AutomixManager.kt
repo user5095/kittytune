@@ -81,9 +81,9 @@ object AutomixManager {
     // and the DEFAULT reset hit the wrong thread. Priority belongs to the thread, so own it.
     private val analysisDispatcher = Executors.newFixedThreadPool(2) { runnable ->
         Thread({
-            runCatching {
+            try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-            }
+            } catch (_: Throwable) {}
             runnable.run()
         }, "automix-analysis").apply { isDaemon = true }
     }.asCoroutineDispatcher()
@@ -97,9 +97,6 @@ object AutomixManager {
 
     private val _mixBeatsLeft = MutableStateFlow<Int?>(null)
     val mixBeatsLeft = _mixBeatsLeft.asStateFlow()
-
-    private val _mixProgress = MutableStateFlow(0f)
-    val mixProgress = _mixProgress.asStateFlow()
 
     // The transition style the current plan will perform; the Mix panel badge reads this.
     private val _currentTransitionStyle =
@@ -148,14 +145,9 @@ object AutomixManager {
         _mixBeatsLeft.value = beats
     }
 
-    fun setMixProgress(progress: Float) {
-        _mixProgress.value = progress.coerceIn(0f, 1f)
-    }
-
     fun clearPlan() {
         currentAutomixPlan = null
         _mixBeatsLeft.value = null
-        _mixProgress.value = 0f
         if (!_isAutomixing.value) {
             _automixDebugInfo.value = null
         }

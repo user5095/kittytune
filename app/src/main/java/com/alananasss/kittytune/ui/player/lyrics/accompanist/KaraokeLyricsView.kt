@@ -3,8 +3,10 @@ package com.alananasss.kittytune.ui.player.lyrics.accompanist
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,12 +55,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastRoundToInt
+import com.alananasss.kittytune.ui.player.lyrics.isRtlText
 import com.mocharealm.accompanist.lyrics.core.model.ISyncedLine
 import com.mocharealm.accompanist.lyrics.core.model.SyncedLyrics
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeAlignment
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeLine
 import com.mocharealm.accompanist.lyrics.core.model.synced.SyncedLine
-import com.mocharealm.accompanist.lyrics.ui.utils.isRtl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -120,7 +122,7 @@ fun KaraokeLyricsView(
     activeScale: Float = 1.00f,
     // Mini-style sweep fill for plain (line-timed) lines; ignored for word-timed karaoke lines.
     lineSweepEnabled: Boolean = false,
-    // What to draw over long instrumental gaps (dots / circle / note+wave / nothing).
+    // What to draw over long instrumental gaps (dots / circle / note / nothing).
     interludeIndicatorStyle: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle =
         com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle.DOTS
 ) {
@@ -186,7 +188,8 @@ fun KaraokeLyricsView(
         }
     }
 
-    val currentTimeMs: () -> Int = currentPosition
+    val latestPosition by rememberUpdatedState(currentPosition)
+    val latestScrubbing by rememberUpdatedState(isScrubbing)
     val timeProvider: () -> Int = currentPosition
 
     val accompanimentToMainMap = remember(lyrics.lines) {
@@ -245,7 +248,7 @@ fun KaraokeLyricsView(
 
     val lyricsFocusState by remember(lyrics, effectiveEndTimes, accompanimentToMainMap, haveDotsIntro) {
         derivedStateOf {
-            val time = currentTimeMs()
+            val time = latestPosition()
             val activeIndex = lyrics.lines.indices.findLast { idx ->
                 time >= lyrics.lines[idx].start && time < effectiveEndTimes[idx]
             }
@@ -293,7 +296,7 @@ fun KaraokeLyricsView(
 
     val isManualScrolling by remember {
         derivedStateOf {
-            (listState.isScrollInProgress && !scrollInCode.value) || isSnapScroll.value || isScrubbing || isReturning.value
+            (listState.isScrollInProgress && !scrollInCode.value) || isSnapScroll.value || latestScrubbing || isReturning.value
         }
     }
 
@@ -309,8 +312,14 @@ fun KaraokeLyricsView(
                 scrollInCode.value = true
                 isReturning.value = true
                 try {
-                    listState.returnToLine(focus) { -followTopPx(listState, stableOffsetPx, keepAliveZonePx) }
-                    lastFocusedIndex = focus
+                    listState.returnToLine(
+                        index = focus,
+                        targetIndex = { lyricsFocusState.firstIndex },
+                    ) { -followTopPx(listState, stableOffsetPx, keepAliveZonePx) }
+                    val settledFocus = lyricsFocusState.firstIndex
+                    if (settledFocus in lyrics.lines.indices) {
+                        lastFocusedIndex = settledFocus
+                    }
                 } finally {
                     isReturning.value = false
                     scrollInCode.value = false
@@ -325,7 +334,7 @@ fun KaraokeLyricsView(
         stableOffsetPx,
     ) {
         androidx.compose.runtime.snapshotFlow {
-            Triple(lyricsFocusState.firstIndex, isScrubbing, isReadingByHand)
+            Triple(lyricsFocusState.firstIndex, latestScrubbing, isReadingByHand)
         }.collectLatest { (firstIndex, scrubbing, readingByHand) ->
             if (readingByHand && !scrubbing) return@collectLatest
             if (firstIndex in lyrics.lines.indices) {
@@ -353,8 +362,11 @@ fun KaraokeLyricsView(
 
                     if (targetItem != null && !isLargeJump) {
                         val scrollOffset = targetItem.offset - desiredOffset
-                        if (kotlin.math.abs(scrollOffset) > 1) {
-                            listState.scrollBy(scrollOffset.toFloat())
+                        if (kotlin.math.abs(scrollOffset) > 4) {
+                            listState.animateScrollBy(
+                                scrollOffset.toFloat(),
+                                animationSpec = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
+                            )
                         }
                     } else if (!isLargeJump && !scrubbing && !isRapidClick) {
                         listState.animateScrollToItem(firstIndex, -desiredOffset)
@@ -436,7 +448,7 @@ fun KaraokeLyricsView(
                     val isLineRtl =
                         when (line) {
                             is KaraokeLine -> {
-                                remember(line.syllables) { line.syllables.any { it.content.isRtl() } }
+                                remember(line.syllables) { line.syllables.any { isRtlText(it.content) } }
                             }
                             else -> false
                         }
@@ -511,7 +523,7 @@ fun KaraokeLyricsView(
                                             is SyncedLine -> when {
                                                 isVisualCenterAligned -> KaraokeAlignment.Unspecified
                                                 isVisualRightAligned -> KaraokeAlignment.End
-                                                l.content.isRtl() -> KaraokeAlignment.End
+                                                isRtlText(l.content) -> KaraokeAlignment.End
                                                 else -> KaraokeAlignment.Start
                                             }
                                             else -> KaraokeAlignment.Start
@@ -527,21 +539,24 @@ fun KaraokeLyricsView(
                                         modifier = Modifier.padding(vertical = 12.dp)
                                     )
                                 }
-                                // Circle and note+wave indicators take
-                                // over the dots' slot in the gap they are drawn over.
+                                // The circle and note indicators take the dots' place over the gap.
                                 else -> com.alananasss.kittytune.ui.player.lyrics.InstrumentalGapIndicator(
                                     kind = when (interludeIndicatorStyle) {
                                         com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle.CIRCLE ->
                                             com.alananasss.kittytune.ui.player.lyrics.InstrumentalIndicatorStyleKind.CIRCLE
                                         else ->
-                                            com.alananasss.kittytune.ui.player.lyrics.InstrumentalIndicatorStyleKind.NOTE_WAVE
+                                            com.alananasss.kittytune.ui.player.lyrics.InstrumentalIndicatorStyleKind.NOTE
                                     },
                                     startMs = (previousLine?.end ?: 0).toLong(),
                                     endMs = (if (showDotsIntro) firstLine!!.start else line.start).toLong(),
                                     positionProvider = { timeProvider().toLong() },
                                     accentColor = textColor,
-                                    contentColor = textColor.copy(alpha = 0.6f),
-                                    modifier = Modifier.padding(vertical = 12.dp)
+                                    contentColor = textColor.copy(alpha = textColor.alpha * 0.45f),
+                                    modifier = if (interludeIndicatorStyle == com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle.CIRCLE) {
+                                        Modifier.padding(vertical = 12.dp)
+                                    } else {
+                                        Modifier
+                                    }
                                 )
                             }
                         }
@@ -552,7 +567,10 @@ fun KaraokeLyricsView(
                                     else if (distanceWeightState.value > 0) {
                                         distanceWeightState.value * blurDelta
                                     } else 0f),
-                            animationSpec = tween(if (isReadingByHand) 250 else 600),
+                            animationSpec = tween(
+                                durationMillis = if (isReadingByHand) 250 else 600,
+                                easing = FastOutSlowInEasing,
+                            ),
                         )
 
                         when (line) {
@@ -612,7 +630,7 @@ fun KaraokeLyricsView(
                             }
 
                             is SyncedLine -> {
-                                val isLineRtlSynced = remember(line.content) { line.content.isRtl() }
+                                val isLineRtlSynced = remember(line.content) { isRtlText(line.content) }
                                 // The current plain line sweeps top-to-bottom when the Sweep
                                 // animation is selected (line-timed lyrics only).
                                 val sweepSpec = if (lineSweepEnabled) KaraokeSweepSpec(

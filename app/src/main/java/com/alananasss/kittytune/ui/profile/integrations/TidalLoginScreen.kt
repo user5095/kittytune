@@ -353,10 +353,10 @@ fun TidalLoginScreen(
     DisposableEffect(Unit) {
         onDispose {
             mainHandler.removeCallbacksAndMessages(null)
-            runCatching {
+            try {
                 webView?.stopLoading()
                 webView?.destroy()
-            }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -511,11 +511,11 @@ fun TidalLoginScreen(
                 key(popup) {
                     DisposableEffect(popup) {
                         onDispose {
-                            runCatching {
+                            try {
                                 (popup.parent as? ViewGroup)?.removeView(popup)
                                 popup.stopLoading()
                                 popup.destroy()
-                            }
+                            } catch (_: Throwable) {}
                         }
                     }
                     Box(

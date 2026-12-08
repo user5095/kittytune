@@ -115,7 +115,7 @@ fun SearchLyricsView(
     }
 
     val focusManager = LocalFocusManager.current
-    var query by remember(viewModel.currentTrack?.id, viewModel.manualSearchQuery) {
+    var query by remember(viewModel.uiCurrentTrack?.id, viewModel.manualSearchQuery) {
         mutableStateOf(viewModel.manualSearchQuery)
     }
     val runSearch: (String) -> Unit = { source ->
@@ -123,7 +123,7 @@ fun SearchLyricsView(
         focusManager.clearFocus()
     }
 
-    LaunchedEffect(viewModel.currentTrack?.id) {
+    LaunchedEffect(viewModel.uiCurrentTrack?.id) {
         val nothingYet = viewModel.unifiedLyricSearchResults.isEmpty() && !viewModel.isManualSearchLoading
         if (nothingYet && query.isNotBlank()) viewModel.searchLyricsManual(query, viewModel.manualSearchProvider)
     }
@@ -408,32 +408,29 @@ private fun GlassSourceChip(
     onClick: () -> Unit,
     isThemeBg: Boolean
 ) {
-    val bgAnim by animateColorAsState(
-        targetValue = when {
-            selected -> MaterialTheme.colorScheme.primary
-            isThemeBg -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f)
-            else -> Color.White.copy(alpha = 0.10f)
-        },
+    val bgAnim = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = selected,
+        selectedColor = MaterialTheme.colorScheme.primary,
+        unselectedColor = if (isThemeBg) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f)
+        else Color.White.copy(alpha = 0.10f),
         animationSpec = tween(200),
         label = "chipBg"
     )
 
-    val contentColorAnim by animateColorAsState(
-        targetValue = when {
-            selected -> MaterialTheme.colorScheme.onPrimary
-            isThemeBg -> MaterialTheme.colorScheme.onSurface
-            else -> Color.White.copy(alpha = 0.90f)
-        },
+    val contentColorAnim = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = selected,
+        selectedColor = MaterialTheme.colorScheme.onPrimary,
+        unselectedColor = if (isThemeBg) MaterialTheme.colorScheme.onSurface
+        else Color.White.copy(alpha = 0.90f),
         animationSpec = tween(200),
         label = "chipContent"
     )
 
-    val borderAnim by animateColorAsState(
-        targetValue = when {
-            selected -> MaterialTheme.colorScheme.primary
-            isThemeBg -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-            else -> Color.White.copy(alpha = 0.15f)
-        },
+    val borderAnim = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = selected,
+        selectedColor = MaterialTheme.colorScheme.primary,
+        unselectedColor = if (isThemeBg) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        else Color.White.copy(alpha = 0.15f),
         animationSpec = tween(200),
         label = "chipBorder"
     )

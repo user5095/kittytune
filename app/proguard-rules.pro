@@ -93,6 +93,7 @@
 # Home feed cache is serialized with Gson. Keep its generic List<Track/Playlist/...>
 # field signatures so a cached feed is not decoded as LinkedTreeMap.
 -keep class com.alananasss.kittytune.ui.home.HomeCacheData { *; }
+-keep class com.alananasss.kittytune.ui.library.LibraryUploadsSnapshot { *; }
 -keep class com.alananasss.kittytune.ui.home.HomeSectionCache { *; }
 -keep class com.alananasss.kittytune.ui.home.ChartRepository$CachedChart { *; }
 -keep class com.alananasss.kittytune.ui.home.** { *; }
@@ -167,9 +168,9 @@
 -dontwarn org.chromium.support_lib_boundary.**
 -keep class com.alananasss.kittytune.ui.common.SafeWebView { *; }
 
-# Accompanist Lyrics (Karaoke models & layout)
--keep class com.mocharealm.accompanist.** { *; }
--dontwarn com.mocharealm.accompanist.**
+# Accompanist Lyrics Core (Karaoke models)
+-keep class com.mocharealm.accompanist.lyrics.core.** { *; }
+-dontwarn com.mocharealm.accompanist.lyrics.core.**
 
 # Core & dynamic strings resolution
 -keep class com.alananasss.kittytune.core.** { *; }
