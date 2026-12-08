@@ -5019,9 +5019,11 @@ query CommentsWithReactions(
         currentStreamSource = trackToPlay.source
         MusicManager.isLoadingTrack = true
 
+        var reusedPreload = false
         if (!isCrossfade) {
             MusicManager.cancelCrossfade()
-            try {
+            if (startAtPositionMs == null && !isTrailerActive) reusedPreload = skipToPreloaded(trackToPlay, autoPlay)
+            if (!reusedPreload) try {
                 MusicManager.player.pause()
                 MusicManager.player.stop()
                 val artist = trackToPlay.displayArtist.ifBlank { getString(R.string.unknown_artist) }
@@ -5157,7 +5159,13 @@ query CommentsWithReactions(
                 startPositionMs = startPos
             )
 
-            playRobustly(index, autoPlay = autoPlay, startPosition = startPos, isCrossfade = isCrossfade, trackOverride = finalTrack)
+            if (reusedPreload) {
+                MusicManager.applyEffects(effectsState)
+                MusicManager.player.currentMediaItem?.let { updateArtworkLater(it, finalTrack.fullResArtwork) }
+                preloadNextTrack()
+            } else {
+                playRobustly(index, autoPlay = autoPlay, startPosition = startPos, isCrossfade = isCrossfade, trackOverride = finalTrack)
+            }
 
             prefetchWaveformsForQueue(index)
 
@@ -5166,6 +5174,28 @@ query CommentsWithReactions(
 
             if (addToHistory && !playerPrefs.getPauseListenHistory()) HistoryRepository.addToHistory(finalTrack)
         }
+    }
+
+    /**
+     * "Next" on the track the player already holds, resolved and buffering for the gapless start:
+     * jumping to it starts at once, where loading it again costs a second.
+     */
+    private fun skipToPreloaded(track: Track, autoPlay: Boolean): Boolean {
+        val player = MusicManager.player
+        val next = player.currentMediaItemIndex + 1
+        if (player.playbackState == Player.STATE_IDLE || next >= player.mediaItemCount) return false
+        val item = player.getMediaItemAt(next)
+        if (item.mediaId != track.id.toString() || item.localConfiguration?.tag !== PlaybackSetup.Prepared) return false
+
+        // Cleared first: the notification reads the events below, and shows buffering while it is set.
+        MusicManager.isLoadingTrack = false
+        player.seekTo(next, 0L)
+        player.removeMediaItems(0, next)
+        player.playWhenReady = autoPlay
+        isLoading = false
+        isPlaying = autoPlay
+        if (autoPlay) startProgressUpdate()
+        return true
     }
 
     /**
