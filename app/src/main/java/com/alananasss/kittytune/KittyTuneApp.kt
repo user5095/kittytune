@@ -3,12 +3,15 @@ package com.alananasss.kittytune
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
 import coil.map.Mapper
 import coil.size.pxOrElse
+import com.alananasss.kittytune.ui.player.PlayerViewModel
 import com.alananasss.kittytune.ui.youtubeArtworkUpgrades
 import com.alananasss.kittytune.utils.Config
 import com.alananasss.kittytune.utils.LocaleUtils
@@ -18,6 +21,13 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 class KittyTuneApp : Application(), ImageLoaderFactory {
+
+    // The playback service and Connect session outlive the activity's task.
+    private val playbackViewModels = ViewModelStore()
+    internal val playerViewModel: PlayerViewModel
+        get() = ViewModelProvider.create(playbackViewModels, ViewModelProvider.AndroidViewModelFactory.getInstance(this))[PlayerViewModel::class]
+
+    internal fun clearPlaybackViewModels() = playbackViewModels.clear()
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(LocaleUtils.updateBaseContextLocale(base))
@@ -31,9 +41,9 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
         LocaleUtils.applyAppLanguage(this)
         Config.init(applicationContext)
 
-        runCatching {
+        try {
             app.rive.runtime.kotlin.core.Rive.init(this)
-        }
+        } catch (_: Throwable) {}
 
         val activeLocale = LocaleUtils.getLocale(this)
         YouTube.locale = YouTubeLocale(
@@ -60,9 +70,9 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
         com.zionhuang.kugou.KuGou.socketFactory =
             com.alananasss.kittytune.data.zapret.ZapretManager.bypassSocketFactory()
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-            runCatching {
+            try {
                 com.alananasss.kittytune.data.zapret.ZapretManager.autoConfigureOnce(this@KittyTuneApp)
-            }
+            } catch (_: Throwable) {}
         }
 
         // Paired once, in step from then on. Costs nothing until something is paired: no port is opened
@@ -74,6 +84,7 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
             // it was.
             com.alananasss.kittytune.data.sync.SyncService.startIfWanted()
         }
+        com.alananasss.kittytune.ui.widget.PetWidget.observeConnectIfPresent(this)
         // The journal can recover listens even with the other device disconnected or unpaired.
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             runCatching { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }

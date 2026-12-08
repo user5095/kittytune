@@ -284,7 +284,7 @@ object Together {
         if (appContext == null) {
             appContext = app
             _isHostLocked.value = prefs()?.getBoolean(KEY_HOST_LOCKED, false) ?: false
-            runCatching {
+            try {
                 val playerPrefs = com.alananasss.kittytune.data.local.PlayerPreferences(app)
                 discordAvatarUrl = playerPrefs.getDiscordAvatarUrl()
                 val tm = com.alananasss.kittytune.data.TokenManager(app)
@@ -293,14 +293,14 @@ object Together {
                 } else {
                     null
                 }
-            }
+            } catch (_: Throwable) {}
         }
         syncDiscordAvatarIfNeeded(app)
     }
 
     fun syncDiscordAvatarIfNeeded(context: Context) {
         val app = context.applicationContext
-        runCatching {
+        try {
             val playerPrefs = com.alananasss.kittytune.data.local.PlayerPreferences(app)
             val token = playerPrefs.getDiscordToken()?.trim()
             if (token.isNullOrEmpty()) {
@@ -327,7 +327,7 @@ object Together {
                     }
                 }
             }
-        }
+        } catch (_: Throwable) {}
     }
 
     fun setHostLocked(locked: Boolean) {
@@ -704,8 +704,9 @@ object Together {
     internal fun sendReaction(code: String, reaction: TogetherReaction) {
         if (_active.value != code || !isConnected.value) return
         if (!reactionLimiter.tryAcquire(System.nanoTime())) return
-        _reactions.tryEmit(TogetherReactionEvent(code, reaction))
-        send(code, TogetherMessage.Reaction(memberId, System.currentTimeMillis(), reaction.wireId))
+        val sender = reactionNickname(myName)
+        _reactions.tryEmit(TogetherReactionEvent(code, reaction, sender))
+        send(code, TogetherMessage.Reaction(memberId, System.currentTimeMillis(), reaction.wireId, sender))
     }
 
     /** Whether this listener may switch automix: only the host, while listening along. */
@@ -961,7 +962,9 @@ object Together {
             is TogetherMessage.Reaction -> {
                 if (isSnapshot || _active.value != code) return
                 val reaction = TogetherReaction.entries.firstOrNull { it.wireId == message.reactionId } ?: return
-                _reactions.tryEmit(TogetherReactionEvent(code, reaction))
+                val sender = reactionNickname(_rooms.value[code]?.members?.get(message.from)?.name)
+                    ?: reactionNickname(message.byName)
+                _reactions.tryEmit(TogetherReactionEvent(code, reaction, sender))
             }
             is TogetherMessage.Control -> if (isHostOf(code) && !_isHostLocked.value) withContext(Dispatchers.Main) {
                 player?.hostControl(message.action, message.positionMs)

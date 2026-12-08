@@ -74,9 +74,10 @@ object SyncClient {
      * @return what happened, never a thrown exception: this runs from a button and every failure
      *   here is a normal outcome of two devices being on different networks.
      */
-    suspend fun exchange(peer: PairingPayload): Result = withContext(Dispatchers.IO) {
+    suspend fun exchange(rawPeer: PairingPayload): Result = withContext(Dispatchers.IO) {
+        val peer = rawPeer.normalized()
         val (marks, events) = try {
-            SyncLog.marks() to SyncLog.all()
+            SyncLog.marks() to SyncLog.eventsToSend(SyncLog.peerMarks(peer.deviceId), peer.deviceId)
         } catch (failure: IOException) {
             return@withContext Result.Failed(describe(failure, peer))
         }
@@ -84,11 +85,7 @@ object SyncClient {
             deviceId = SyncLog.deviceId,
             deviceName = SyncLog.deviceName,
             marks = marks,
-            events = SyncMerge.eventsToSend(
-                events,
-                SyncLog.peerMarks(peer.deviceId),
-                peer.deviceId,
-            ),
+            events = events,
             // Only when we are actually reachable. Handing over an address that answers nothing would
             // have the peer retrying it for ever instead of waiting to be called.
             callback = SyncService.selfPairing().takeIf { SyncService.isRunning },
@@ -150,7 +147,7 @@ object SyncClient {
                     return Result.Failed("HTTP ${response.code}")
                 }
                 val body = response.body?.string().orEmpty()
-                val reply = runCatching { gson.fromJson(body, SyncExchange::class.java) }.getOrNull()
+                val reply = runCatching { gson.fromJson(body, SyncExchange::class.java)?.normalized() }.getOrNull()
                     ?: return Result.Failed("malformed reply")
 
                 val applied = SyncApply.mergeAndApply(reply.events)

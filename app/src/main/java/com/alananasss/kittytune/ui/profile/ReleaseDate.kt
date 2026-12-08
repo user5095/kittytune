@@ -31,6 +31,12 @@ internal object ReleaseDate {
         return DateTimeFormatter.ofPattern(pattern, locale).format(date)
     }
 
+    /** Short month with day and year: "15 сент. 2025", "Sep 15, 2025". */
+    internal fun shortFormat(date: LocalDate, locale: Locale = Locale.getDefault()): String {
+        val pattern = SHORT_PATTERNS[locale.language] ?: DEFAULT_SHORT_PATTERN
+        return DateTimeFormatter.ofPattern(pattern, locale).format(date)
+    }
+
     internal fun format(date: LocalDate, today: LocalDate, locale: Locale): String {
         val patterns = PATTERNS[locale.language] ?: DEFAULT_PATTERNS
         val pattern = if (date.year == today.year) patterns.first else patterns.second
@@ -41,7 +47,7 @@ internal object ReleaseDate {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
         // A bare date, which is what catalogues give.
-        runCatching { return LocalDate.parse(text.take(10)) }
+        try { return LocalDate.parse(text.take(10)) } catch (_: Throwable) {}
         val date = TIMESTAMP_FORMATS.firstNotNullOfOrNull { pattern ->
             runCatching { SimpleDateFormat(pattern, Locale.US).parse(text) }.getOrNull()
         } ?: return null

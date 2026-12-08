@@ -36,6 +36,11 @@ internal fun PlaybackSnapshot.withConnectQueue(
     return copy(queue = previous.queue).sanitized()
 }
 
+data class ConnectAiVerdict(
+    @SerializedName("score") val score: Float,
+    @SerializedName("isAi") val isAi: Boolean,
+)
+
 /** The last playable queue and playhead, independent of the append-only listen history. */
 data class PlaybackSnapshot(
     @SerializedName("deviceId") val deviceId: String,
@@ -52,12 +57,21 @@ data class PlaybackSnapshot(
     @SerializedName("speed") val speed: Float? = null,
     @SerializedName("sleepTimerRemainingMs") val sleepTimerRemainingMs: Long? = null,
     @SerializedName("sleepTimerEndOfTrack") val sleepTimerEndOfTrack: Boolean? = null,
+    @SerializedName("durationMs") val durationMs: Long? = null,
+    @SerializedName("aiVerdict") val aiVerdict: ConnectAiVerdict? = null,
 ) {
-    fun projectedPosition(nowMs: Long): Long {
-        val elapsed = if (isPlaying) (nowMs - updatedAtMs).coerceAtLeast(0L) else 0L
-        val duration = (queue as? List<*>)?.filterIsInstance<Track>()?.getOrNull(currentIndex)?.durationMs?.takeIf { it > 0L }
-        val projected = positionMs.coerceAtLeast(0L) + elapsed
-        return if (duration != null) projected.coerceAtMost(duration) else projected
+    val currentTrack: Track? get() = (queue as? List<*>)?.getOrNull(currentIndex) as? Track
+    val playbackDurationMs: Long? get() = durationMs?.takeIf { it > 0L }
+        ?: currentTrack?.actualDurationMs?.takeIf { it > 0L }
+    val playbackSpeed: Float get() = speed?.takeIf { it in 0.25f..3f } ?: 1f
+
+    fun projectedPosition(nowMs: Long): Long = positionAfter(nowMs - updatedAtMs)
+
+    internal fun positionAfter(elapsedMs: Long): Long {
+        val advance = if (isPlaying) (elapsedMs.coerceAtLeast(0L) * playbackSpeed.toDouble()).toLong() else 0L
+        val start = positionMs.coerceAtLeast(0L)
+        val projected = start + advance.coerceAtMost(Long.MAX_VALUE - start)
+        return playbackDurationMs?.let(projected::coerceAtMost) ?: projected
     }
 }
 

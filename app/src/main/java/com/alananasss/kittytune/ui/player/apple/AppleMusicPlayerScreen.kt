@@ -121,7 +121,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.alananasss.kittytune.R
-import com.alananasss.kittytune.audio.ai.AiDetectionManager
 import com.alananasss.kittytune.data.local.AppleMusicControlsAlign
 import com.alananasss.kittytune.data.local.AppleMusicPortraitArt
 import com.alananasss.kittytune.data.local.AppleTabletCoverMode
@@ -1114,7 +1113,7 @@ private fun AppleVolumeRow(modifier: Modifier = Modifier) {
         if (max <= 0) return
         val target = (fraction * max).roundToInt().coerceIn(0, max)
         volumeFraction = target.toFloat() / max
-        runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+        try { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) } catch (_: Throwable) {}
     }
 
     Row(
@@ -1367,12 +1366,13 @@ private fun AppleArtistAndBadges(
     TrackArtistText(
         track = track,
         viewModel = viewModel,
+        showAlbum = true,
         color = artistColor,
         style = LocalTextStyle.current.copy(fontSize = 17.sp, fontWeight = FontWeight.Normal),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
     )
-    val aiResult by AiDetectionManager.result.collectAsState()
+    val aiResult = viewModel.uiAiDetectionResult
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)

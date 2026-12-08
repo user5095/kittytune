@@ -142,7 +142,7 @@ class TokenManager(private val context: Context) {
             .apply()
 
         com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = null
-        runCatching { com.alananasss.kittytune.data.local.PlayerPreferences(context).setCachedAvatarUrl(null) }
+        try { com.alananasss.kittytune.data.local.PlayerPreferences(context).setCachedAvatarUrl(null) } catch (_: Throwable) {}
 
         LikeRepository.clear()
         RepostRepository.clear()
@@ -150,6 +150,7 @@ class TokenManager(private val context: Context) {
         VibesRepository.clear()
         context.getSharedPreferences("home_cache", Context.MODE_PRIVATE).edit().clear().apply()
         context.getSharedPreferences("library_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+        com.alananasss.kittytune.ui.library.LibraryUploadsCache.clearOnLogout(context)
 
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             try {

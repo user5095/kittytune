@@ -1,16 +1,6 @@
 package com.alananasss.kittytune.ui.player.lyrics.accompanist
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,9 +22,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -50,19 +40,34 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.alananasss.kittytune.ui.player.lyrics.BackingVocalRun
+import com.alananasss.kittytune.ui.player.lyrics.backingVocalRuns
+import com.alananasss.kittytune.ui.player.lyrics.isRtlText
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeAlignment
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeLine
-import com.mocharealm.accompanist.lyrics.ui.utils.LayerPaint
-import com.mocharealm.accompanist.lyrics.ui.utils.easing.Bounce
-import com.mocharealm.accompanist.lyrics.ui.utils.easing.DipAndRise
-import com.mocharealm.accompanist.lyrics.ui.utils.easing.Swell
-import com.mocharealm.accompanist.lyrics.ui.utils.isPunctuation
-import com.mocharealm.accompanist.lyrics.ui.utils.isRtl
 import kotlin.math.roundToInt
 
 private const val FixedSimpleAnimationDurationMs = 700f
 private const val MaxSimpleFloatOffsetY = 4f
 private val SimpleFloatEasing = CubicBezierEasing(0.0f, 0.0f, 0.2f, 1.0f)
+private val KaraokeLayerPaint = Paint()
+
+// Keep the same quadratic curves as the previous renderer: dip at 0.5, swell at 0.5,
+// and the glow at full strength at 0.7. The closed forms avoid constructing an easing per word.
+private fun dipAndRise(progress: Float, dip: Double): Float {
+    val fraction = progress.toDouble()
+    return (fraction * ((2.0 + 4.0 * dip) * fraction - (1.0 + 4.0 * dip))).toFloat()
+}
+
+private fun swell(progress: Float, amount: Double): Float {
+    val fraction = progress.toDouble()
+    return (4.0 * amount * fraction * (1.0 - fraction)).toFloat()
+}
+
+private fun bounce(progress: Float): Float {
+    val fraction = progress.toDouble()
+    return (fraction * (1.0 - fraction) / (0.7 * 0.3)).toFloat()
+}
 
 /**
  * Creates a horizontal gradient brush that represents the karaoke progress.
@@ -196,7 +201,7 @@ fun DrawScope.drawLyricsLineSweep(
     val bandOrigin = textTop + progress * textSpan
 
     drawIntoCanvas { canvas ->
-        canvas.saveLayer(Rect(0f, 0f, size.width, size.height), LayerPaint)
+        canvas.saveLayer(Rect(0f, 0f, size.width, size.height), KaraokeLayerPaint)
         rowRenderData.forEach { row ->
             drawRowText(row.rowLayouts, color, blendMode, false, currentTimeMs, showPhonetic, glow)
         }
@@ -241,7 +246,7 @@ fun DrawScope.drawLyricsLine(
 
         drawIntoCanvas { canvas ->
             val layerBounds = rowData.layerBounds
-            canvas.saveLayer(layerBounds, LayerPaint)
+            canvas.saveLayer(layerBounds, KaraokeLayerPaint)
 
             drawRowText(
                 rowLayouts,
@@ -260,6 +265,22 @@ fun DrawScope.drawLyricsLine(
                 blendMode = BlendMode.DstIn
             )
             canvas.restore()
+        }
+    }
+}
+
+private fun DrawScope.drawBackingVocalRun(
+    rows: List<RowRenderData>,
+    run: BackingVocalRun,
+    timeMs: Int,
+    color: Color,
+) {
+    for (row in rows) {
+        for (layout in row.rowLayouts) {
+            val opacity = run.syllableOpacityAt(layout.syllable, timeMs)
+            if (opacity > 0f) {
+                drawText(layout.textLayoutResult, color = color.copy(alpha = color.alpha * opacity), topLeft = layout.position)
+            }
         }
     }
 }
@@ -289,8 +310,8 @@ private fun DrawScope.drawRowText(
             val latestStartTime = wordAnimInfo.wordEndTime - awesomeDuration
             val animationIntensityBase =
                 ((wordAnimInfo.wordDuration - fastCharAnimationThresholdMs * numCharsInWord) / 1000)
-            val dipAndRise = DipAndRise(dip = (0.5 * animationIntensityBase).coerceIn(0.0, 0.5))
-            val swell = Swell((0.1 * animationIntensityBase).coerceIn(0.0, 0.1))
+            val dip = (0.5 * animationIntensityBase).coerceIn(0.0, 0.5)
+            val swellAmount = (0.1 * animationIntensityBase).coerceIn(0.0, 0.1)
 
             syllableLayout.syllable.content.forEachIndexed { charIndex, _ ->
                 val singleCharLayoutResult =
@@ -307,15 +328,15 @@ private fun DrawScope.drawRowText(
                         0f, 1f
                     )
 
-                val floatOffset = 4f * dipAndRise.transform(1.0f - awesomeProgress)
-                val scale = 1f + swell.transform(awesomeProgress)
+                val floatOffset = 4f * dipAndRise(1f - awesomeProgress, dip)
+                val scale = 1f + swell(awesomeProgress, swellAmount)
 
                 val centeredOffsetX = (charBox.width - singleCharLayoutResult.size.width) / 2f
                 val xPos = syllableLayout.position.x + charBox.left + centeredOffsetX
                 val baselineCorrection = syllableLayout.firstBaseline - singleCharLayoutResult.firstBaseline
                 val yPos = syllableLayout.position.y + baselineCorrection + floatOffset
 
-                val blurRadius = 10f * Bounce.transform(awesomeProgress)
+                val blurRadius = 10f * bounce(awesomeProgress)
                 val shadow = Shadow(
                     color = drawColor.copy(0.4f), offset = Offset(0f, 0f), blurRadius = blurRadius
                 )
@@ -351,8 +372,8 @@ private fun DrawScope.drawRowText(
                             0f, 1f
                         )
 
-                    val floatOffset = 4f * dipAndRise.transform(1.0f - awesomeProgress)
-                    val scale = 1f + swell.transform(awesomeProgress)
+                    val floatOffset = 4f * dipAndRise(1f - awesomeProgress, dip)
+                    val scale = 1f + swell(awesomeProgress, swellAmount)
 
                     val phoneticX = syllableLayout.position.x
                     val phoneticY =
@@ -368,11 +389,11 @@ private fun DrawScope.drawRowText(
                 }
             }
         } else {
-            val driverLayout = if (syllableLayout.syllable.content.trim().isPunctuation()) {
+            val driverLayout = if (syllableLayout.syllable.content.trim().isPunctuationOnly()) {
                 var searchIndex = index - 1
                 while (searchIndex >= 0) {
                     val candidate = rowLayouts[searchIndex]
-                    if (!candidate.syllable.content.trim().isPunctuation()) {
+                    if (!candidate.syllable.content.trim().isPunctuationOnly()) {
                         break
                     }
                     searchIndex--
@@ -425,7 +446,7 @@ private fun DrawScope.drawRowText(
 }
 
 @Composable
-fun KaraokeLineText(
+internal fun KaraokeLineText(
     line: KaraokeLine,
     currentTimeProvider: () -> Int,
     modifier: Modifier = Modifier,
@@ -444,9 +465,10 @@ fun KaraokeLineText(
     // Mini-style top-to-bottom sweep fill, for a line-timed line drawn as syllables (all of them light
     // at once - the kind of line a line WITH backing vocals becomes when they are split off).
     // Non-null only while the line is current; null draws the usual per-word gradient fill.
-    sweep: KaraokeSweepSpec? = null
+    sweep: KaraokeSweepSpec? = null,
+    backingVocalRun: BackingVocalRun? = null,
 ) {
-    val isLineRtl = remember(line.syllables) { line.syllables.any { it.content.isRtl() } }
+    val isLineRtl = remember(line.syllables) { line.syllables.any { isRtlText(it.content) } }
 
     val isCenterAligned = remember(line.alignment) {
         line.alignment == KaraokeAlignment.Unspecified
@@ -476,78 +498,28 @@ fun KaraokeLineText(
         }
     }
 
-    val mainLine = line as? KaraokeLine.MainKaraokeLine
-    val accompanimentLinesBeforeMain =
-        mainLine?.accompanimentLines?.filter { it.start < line.start }.orEmpty()
-    val accompanimentLinesAfterMain =
-        mainLine?.accompanimentLines?.filter { it.start >= line.start }.orEmpty()
-
-    @Composable
-    fun AccompanimentLines(isBefore: Boolean, accompanimentLines: List<KaraokeLine>) {
-        accompanimentLines.forEach { bgLine ->
-            val isAccompanimentVisible by remember(bgLine) {
-                derivedStateOf {
-                    val currentTime = currentTimeProvider()
-                    currentTime >= (bgLine.start - 600) && currentTime <= (bgLine.end + 600)
-                }
-            }
-
-            AnimatedVisibility(
-                visible = isAccompanimentVisible,
-                enter = scaleIn(
-                    tween(600), transformOrigin = TransformOrigin(
-                        if (isCenterAligned) 0.5f else if (isRightAligned) 1f else 0f, if (isBefore) 1f else 0f
-                    )
-                ) + fadeIn(tween(600)) + slideInVertically(
-                    tween(600)
-                ) + expandVertically(tween(600), if (isBefore) Alignment.Top else Alignment.Bottom),
-                exit = scaleOut(
-                    tween(600), transformOrigin = TransformOrigin(
-                        if (isCenterAligned) 0.5f else if (isRightAligned) 1f else 0f, if (isBefore) 1f else 0f
-                    )
-                ) + fadeOut(tween(600)) + slideOutVertically(
-                    tween(600)
-                ) + shrinkVertically(tween(600), if (isBefore) Alignment.Top else Alignment.Bottom),
-            ) {
-                LyricsLineItem(
-                    isFocused = true,
-                    isRightAligned = isRightAligned,
-                    isCenterAligned = isCenterAligned,
-                    onLineClicked = { },
-                    onLinePressed = { },
-                    blurRadius = { 0f },
-                    blendMode = blendMode,
-                    activeAlpha = 0.6f,
-                    inactiveAlpha = 0.2f
-                ) {
-                    KaraokeLineText(
-                        line = bgLine,
-                        currentTimeProvider = currentTimeProvider,
-                        normalLineTextStyle = normalLineTextStyle,
-                        accompanimentLineTextStyle = accompanimentLineTextStyle,
-                        phoneticTextStyle = phoneticTextStyle,
-                        activeColor = activeColor,
-                        blendMode = blendMode,
-                        showDebugRectangles = showDebugRectangles,
-                        showTranslation = showTranslation,
-                        showPhonetic = showPhonetic,
-                        textMeasurer = textMeasurer,
-                        activeScale = activeScale
-                    )
-                }
-            }
-        }
+    val (backingBefore, backingAfter) = remember(line) {
+        val phrases = (line as? KaraokeLine.MainKaraokeLine)?.accompanimentLines.orEmpty()
+        backingVocalRuns(phrases, line.end).partition { it.line.start < line.start }
     }
 
     Column(
         modifier = modifier.fillMaxWidth().padding(
-            vertical = 8.dp, horizontal = if (line is KaraokeLine.AccompanimentKaraokeLine) 0.dp
+            vertical = if (line is KaraokeLine.AccompanimentKaraokeLine) 2.dp else 8.dp,
+            horizontal = if (line is KaraokeLine.AccompanimentKaraokeLine) 0.dp
             else 16.dp
         ),
         verticalArrangement = Arrangement.spacedBy(2.dp),
         horizontalAlignment = columnHorizontalAlignment
     ) {
-        AccompanimentLines(true, accompanimentLinesBeforeMain)
+        BackingVocalRows(
+            runs = backingBefore,
+            currentTimeProvider = currentTimeProvider,
+            textStyle = accompanimentLineTextStyle,
+            activeColor = activeColor,
+            blendMode = blendMode,
+            expandFrom = Alignment.Bottom,
+        )
 
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val density = LocalDensity.current
@@ -642,7 +614,9 @@ fun KaraokeLineText(
 
             Canvas(modifier = Modifier.size(maxWidth, (totalHeight.roundToInt() + 8).toDp())) {
                 val time = currentTimeProvider()
-                if (sweep != null) {
+                if (backingVocalRun != null) {
+                    drawBackingVocalRun(rowRenderData, backingVocalRun, time, activeColor)
+                } else if (sweep != null) {
                     // The line-timed line with its backing vocals split off: the same
                     // top-to-bottom sweep a plain SyncedLine gets, drawn over syllables.
                     drawLyricsLineSweep(
@@ -694,7 +668,13 @@ fun KaraokeLineText(
                 )
             }
         }
-        AccompanimentLines(false, accompanimentLinesAfterMain)
+        BackingVocalRows(
+            runs = backingAfter,
+            currentTimeProvider = currentTimeProvider,
+            textStyle = accompanimentLineTextStyle,
+            activeColor = activeColor,
+            blendMode = blendMode,
+        )
     }
 }
 

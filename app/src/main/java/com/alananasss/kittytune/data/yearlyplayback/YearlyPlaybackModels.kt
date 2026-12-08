@@ -132,6 +132,20 @@ sealed class ApiYearlyPlaybackTimelineItem {
     }
 }
 
+@Immutable
+sealed class ArtboardAction {
+    data class TogglePlaylistLike(
+        val trigger: String,
+        val playlistUrn: String,
+        val stateBinding: String
+    ) : ArtboardAction()
+
+    data class Deeplink(
+        val trigger: String,
+        val deeplink: String
+    ) : ArtboardAction()
+}
+
 /**
  * Domain block model consumed by the Compose UI.
  * Direct parity with SoundCloud:
@@ -149,8 +163,14 @@ sealed class Block {
         override val durationMs: Int,
         override val index: Int,
         override val backgroundTrack: ApiYearlyTrackStub?,
-        val textRuns: List<ArtBoardTextRun> = emptyList()
-    ) : Block()
+        val textRuns: List<ArtBoardTextRun> = emptyList(),
+        val shareUrn: String? = null,
+        val playlistUrn: String? = null,
+        val actions: List<ArtboardAction> = emptyList()
+    ) : Block() {
+        fun text(key: String): String? =
+            textRuns.firstOrNull { it.key == key }?.value?.takeIf { it.isNotBlank() }
+    }
 
     data class SavePlaylist(
         override val artboardId: String,
@@ -227,3 +247,11 @@ sealed class YearlyPlaybackEvent {
     data class LikePlaylist(val urn: String, val liked: Boolean) : YearlyPlaybackEvent()
     object Close : YearlyPlaybackEvent()
 }
+
+
+internal data class WrappedHubAvailability(
+    val isChecking: Boolean = true,
+    val playlistAvailable: Map<Int, Boolean> = emptyMap(),
+    val fanStoryAvailable: Map<Int, Boolean> = emptyMap(),
+    val creatorStoryAvailable: Map<Int, Boolean> = emptyMap(),
+)

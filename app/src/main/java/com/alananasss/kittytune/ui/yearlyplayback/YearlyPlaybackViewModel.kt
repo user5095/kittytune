@@ -16,7 +16,10 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.alananasss.kittytune.R
+import com.alananasss.kittytune.data.DownloadManager
+import com.alananasss.kittytune.data.LikeRepository
 import com.alananasss.kittytune.data.yearlyplayback.ApiYearlyPlaybackAsset
+import com.alananasss.kittytune.data.yearlyplayback.ArtboardAction
 import com.alananasss.kittytune.data.yearlyplayback.Block
 import com.alananasss.kittytune.data.yearlyplayback.ErrorType
 import com.alananasss.kittytune.data.yearlyplayback.ImageAssetStore
@@ -60,6 +63,9 @@ class YearlyPlaybackViewModel(application: Application) : AndroidViewModel(appli
     private val _blocks = MutableStateFlow<List<Block>>(emptyList())
     val blocks: StateFlow<List<Block>> = _blocks.asStateFlow()
 
+    private val _imageAssets = MutableStateFlow<Map<String, String>>(emptyMap())
+    val imageAssets: StateFlow<Map<String, String>> = _imageAssets.asStateFlow()
+
     private val _currentIndex = MutableStateFlow(0)
     val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
 
@@ -85,7 +91,7 @@ class YearlyPlaybackViewModel(application: Application) : AndroidViewModel(appli
     fun loadData(
         target: YearlyPlaybackTarget = YearlyPlaybackTarget.FAN,
         variant: YearlyPlaybackVariant = YearlyPlaybackVariant.CURRENT_YEAR,
-        year: Int = 2025
+        year: Int = YearlyPlaybackRepository.LATEST_WRAPPED_STORY_YEAR
     ) {
         this.target = target
         this.variant = variant
@@ -97,13 +103,14 @@ class YearlyPlaybackViewModel(application: Application) : AndroidViewModel(appli
 
         _riveFile.value = null
         _blocks.value = emptyList()
+        _imageAssets.value = emptyMap()
         _currentIndex.value = 0
         imageAssetStore.clear()
 
         loadDataJob = viewModelScope.launch {
             _state.value = YearlyPlaybackState.Prepare.InitData
 
-            val result = repository.fetchData(target, variant, year)
+            val result = repository.fetchData(target, year)
             result.onSuccess { data ->
                 val loadedBlocks = data.blocks
                 if (loadedBlocks.isEmpty()) {
@@ -112,17 +119,20 @@ class YearlyPlaybackViewModel(application: Application) : AndroidViewModel(appli
                 }
 
                 _blocks.value = loadedBlocks
+                _imageAssets.value = data.imageAssets.associate { asset ->
+                    asset.assetId to asset.url.replace("{size}", "t500x500")
+                }
                 _currentIndex.value = 0
 
                 // If authentic Rive animation URL is provided, load the Rive file and images
-                if (!data.riveAssetUrl.isNullOrEmpty()) {
+                if (!data.riveAssetUrl.isNullOrEmpty() || year == YearlyPlaybackRepository.LATEST_WRAPPED_STORY_YEAR) {
                     // Pre-populate allowedNames BEFORE loading Rive file (matches SoundCloud decompiled parity!)
                     imageAssetStore.clear()
                     data.imageAssets.forEach { imageAssetStore.allowedNames.add(it.assetId) }
                     Log.d("YearlyPlaybackVM", "Allowed ImageAsset names pre-populated: ${imageAssetStore.allowedNames}")
 
                     _state.value = YearlyPlaybackState.Prepare.InitRive(data)
-                    val loadedRive = riveFileManager.loadRiveFile(target, data.riveAssetUrl)
+                    val loadedRive = riveFileManager.loadRiveFile(target, year, data.riveAssetUrl)
                     if (loadedRive != null) {
                         _riveFile.value = loadedRive
                         _state.value = YearlyPlaybackState.Prepare.InitDownloadImages(data, loadedRive)
@@ -308,10 +318,73 @@ class YearlyPlaybackViewModel(application: Application) : AndroidViewModel(appli
             // Extract the real numeric ID from the URN (e.g. "soundcloud:playlists:1545548310" -> 1545548310L)
             // Using hashCode() as a fake ID caused 404s in the library when it tried to fetch
             // the playlist from /playlists/{hashId}. System playlists use a hash of their URN.
-            val plId = extractPlaylistId(savePlaylist.playlistUrn)
-            com.alananasss.kittytune.data.LikeRepository.togglePlaylistLike(plId, updatedLike, urn = savePlaylist.playlistUrn)
-            _events.tryEmit(YearlyPlaybackEvent.LikePlaylist(savePlaylist.playlistUrn, updatedLike))
+            setWrappedPlaylistSaved(savePlaylist.playlistUrn, updatedLike)
         }
+    }
+
+    fun setWrappedPlaylistSaved(urn: String, isSaved: Boolean) {
+        if (urn.isBlank()) return
+        val id = extractPlaylistId(urn)
+        LikeRepository.togglePlaylistLike(id, isSaved, urn = urn)
+        if (isSaved) {
+            viewModelScope.launch {
+                val fetched = repository.fetchPlaylistByUrn(urn)
+                if (fetched != null) {
+                    val normalized = fetched.copy(
+                        id = id,
+                        urn = fetched.urn ?: urn
+                    )
+                    DownloadManager.importPlaylistToLibrary(
+                        playlist = normalized,
+                        tracks = fetched.tracks.orEmpty(),
+                        syncToCloud = false,
+                        likePlaylist = false
+                    )
+                }
+            }
+        }
+        _events.tryEmit(YearlyPlaybackEvent.LikePlaylist(urn, isSaved))
+    }
+
+    fun toggleWrappedPlaylistSaved(urn: String) {
+        if (urn.isBlank()) return
+        val id = extractPlaylistId(urn)
+        val currentlySaved = LikeRepository.isPlaylistLiked(id)
+        setWrappedPlaylistSaved(urn, !currentlySaved)
+    }
+
+    fun handleArtboardAction(
+        action: ArtboardAction,
+        onNavigateToPlaylist: (String) -> Unit
+    ) {
+        when (action) {
+            is ArtboardAction.TogglePlaylistLike -> toggleWrappedPlaylistSaved(action.playlistUrn)
+            is ArtboardAction.Deeplink -> {
+                val link = action.deeplink.trim()
+                when {
+                    link.startsWith("soundcloud://playlists/") -> {
+                        val rawId = link.removePrefix("soundcloud://playlists/").substringBefore('?').trim('/')
+                        if (rawId.isNotEmpty()) {
+                            releaseForNavigationHandoff()
+                            onNavigateToPlaylist("soundcloud:playlists:$rawId")
+                        }
+                    }
+                    link.startsWith("soundcloud://system-playlists/") -> {
+                        val suffix = link.removePrefix("soundcloud://system-playlists/").substringBefore('?').trim('/')
+                        if (suffix.isNotEmpty()) {
+                            releaseForNavigationHandoff()
+                            onNavigateToPlaylist("soundcloud:system-playlists:$suffix")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun releaseForNavigationHandoff() {
+        cancelAutoAdvance()
+        _isPaused.value = true
+        audioPlayer.stop()
     }
 
     fun onShareClicked() {

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -97,10 +96,20 @@ fun RecapCarouselSection(
     onOpenRecap: (String) -> Unit,
     onSeeAll: () -> Unit,
     modifier: Modifier = Modifier,
+    /** The Compact stats style: one low row of small cards under a plain title. */
+    compact: Boolean = false,
 ) {
     val viewModel: RecapsViewModel = viewModel()
     val summaries = viewModel.summaries
     val next = viewModel.upcoming.firstOrNull()
+
+    if (compact) {
+        CompactRecapRow(summaries, next, viewModel.isLoading, onSeeAll, modifier) { summary ->
+            viewModel.markSeen(summary.period.id)
+            onOpenRecap(summary.period.id)
+        }
+        return
+    }
 
     Column(modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -159,6 +168,79 @@ fun RecapCarouselSection(
 
 private val RECAP_CAROUSEL_HEIGHT = 248.dp
 
+/** The recaps for the Compact style: a title row and small horizontal cards, about a list row high. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun CompactRecapRow(
+    summaries: List<RecapSummary>,
+    next: RecapPeriod?,
+    isLoading: Boolean,
+    onSeeAll: () -> Unit,
+    modifier: Modifier,
+    onOpen: (RecapSummary) -> Unit,
+) {
+    Column(modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                stringResource(R.string.recaps_section),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            androidx.compose.material3.TextButton(onClick = hapticAction(HapticKind.UI) { onSeeAll() }) {
+                Text(stringResource(R.string.recaps_see_all))
+            }
+        }
+        when {
+            summaries.isEmpty() && isLoading -> Box(Modifier.fillMaxWidth().height(64.dp), contentAlignment = Alignment.Center) {
+                LoadingIndicator()
+            }
+            summaries.isEmpty() -> next?.let { UpcomingCard(it, Modifier.fillMaxWidth()) }
+            else -> LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(summaries, key = { it.period.id }) { summary ->
+                    val palette = summary.period.palette(MaterialTheme.colorScheme)
+                    Surface(
+                        onClick = hapticAction(HapticKind.UI) { onOpen(summary) },
+                        shape = RoundedCornerShape(18.dp),
+                        color = palette.container,
+                        contentColor = palette.onContainer,
+                        modifier = Modifier.width(196.dp).height(64.dp),
+                    ) {
+                        Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier.size(40.dp).clip(summary.period.polygon().toShape())
+                                    .background(palette.onContainer.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(summary.period.icon(), contentDescription = null, modifier = Modifier.size(20.dp))
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    summary.period.title(),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Black,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    stringResource(R.string.recap_minutes_short, formatMinutes(summary.totalListenMs)),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.onContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                )
+                            }
+                            if (summary.isNew) {
+                                Box(Modifier.size(8.dp).clip(CircleShape).background(palette.onContainer))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CarouselItemScope.CarouselRecapCard(summary: RecapSummary, onClick: () -> Unit) {
     val palette = summary.period.palette(MaterialTheme.colorScheme)
@@ -182,12 +264,12 @@ private fun RecapCardContent(summary: RecapSummary, palette: RecapPalette, compa
     val period = summary.period
     Box(Modifier.fillMaxSize()) {
         SpinningShape(
-            polygon = period.polygon(),
-            color = palette.accent.copy(alpha = 0.22f),
+            polygon = period.artworkPolygon(),
+            color = palette.onContainer.copy(alpha = 0.18f),
             modifier = Modifier
-                .size(if (compact) 120.dp else 170.dp)
                 .align(Alignment.TopEnd)
-                .offset(x = 40.dp, y = (-36).dp),
+                .padding(top = 12.dp, end = 12.dp)
+                .size(if (compact) 88.dp else 124.dp),
         )
         Column(Modifier.fillMaxSize().padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

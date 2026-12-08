@@ -45,6 +45,8 @@ import com.alananasss.kittytune.data.sync.ConnectMessage
 import com.alananasss.kittytune.data.sync.PlaybackSnapshot
 import com.alananasss.kittytune.data.sync.SyncPlayback
 import com.alananasss.kittytune.data.sync.SyncScheduler
+import com.alananasss.kittytune.data.sync.SyncPeers
+import kotlinx.coroutines.flow.first
 import com.alananasss.kittytune.data.spotify.SpotifyArtistRef
 import com.alananasss.kittytune.data.local.AppDatabase
 import com.alananasss.kittytune.data.local.LocalTrack
@@ -67,9 +69,13 @@ import com.alananasss.kittytune.data.network.MusixmatchClient
 import com.alananasss.kittytune.data.network.RetrofitClient
 import com.alananasss.kittytune.data.network.SoundCloudTelemetryTracker
 import com.alananasss.kittytune.domain.*
+import com.alananasss.kittytune.data.sync.ConnectAiVerdict
 import com.alananasss.kittytune.ui.player.lyrics.LyricLine
 import com.alananasss.kittytune.ui.player.lyrics.LyricSinger
 import com.alananasss.kittytune.ui.player.lyrics.LyricsUtils
+import com.alananasss.kittytune.ui.player.lyrics.isLeadVocal
+import com.alananasss.kittytune.ui.player.lyrics.parseLrcLibLyrics
+import com.alananasss.kittytune.ui.player.lyrics.parseLyrics
 import com.google.gson.Gson
 import kotlinx.coroutines.*
 import androidx.compose.runtime.snapshotFlow
@@ -111,7 +117,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     com.alananasss.kittytune.data.together.TogetherPlayer {
 
     private var lastSeekTimestamp: Long = 0L
+    private var remoteDeviceId by mutableStateOf<String?>(null)
+    val isRemotePlayback: Boolean get() = remoteDeviceId != null
     private var remotePeer by mutableStateOf<ConnectPeerState?>(null)
+    private var connectAiVerdict by mutableStateOf<Pair<PlaybackTrackKey, ConnectAiVerdict>?>(null)
+    private var localAiResult by mutableStateOf<AiDetectionManager.Result?>(null)
     private var remotePosition by mutableLongStateOf(0L)
     private var remoteScrubPosition by mutableLongStateOf(0L)
     private var remoteTrackLiked by mutableStateOf(false)
@@ -120,31 +130,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var applyingConnectCommand = false
     private var retryAttempts = 0
     val playbackDeviceLabel: String?
-        get() = ConnectManager.selectedDevice.value?.let { id ->
+        get() = remoteDeviceId?.let { id ->
             val peer = remotePeer
             val name = peer?.name ?: com.alananasss.kittytune.data.sync.SyncPeers.find(id)?.label.orEmpty()
             val app = com.alananasss.kittytune.KittyTuneApp.instance
             if (peer?.connected == true) app.getString(R.string.connect_playing_on, name)
             else "$name · ${app.getString(R.string.connect_offline)}"
         }
-    val uiIsLiked: Boolean get() = if (remotePeer?.snapshot != null) remotePeer?.snapshot?.isLiked ?: remoteTrackLiked else isLiked
+    val uiIsLiked: Boolean get() = if (isRemotePlayback) remotePeer?.snapshot?.isLiked ?: remoteTrackLiked else isLiked
     var uiCurrentTrack: Track?
-        get() = remotePeer?.snapshot?.let { it.queue.getOrNull(it.currentIndex) } ?: currentTrack
+        get() = if (isRemotePlayback) com.alananasss.kittytune.data.sync.RemoteQueueArtwork.withCover(remotePeer?.snapshot?.currentTrack) else currentTrack
         set(value) { currentTrack = value }
     var uiIsPlaying: Boolean
-        get() = if (ConnectManager.selectedDevice.value != null) remotePeer?.connected == true && remotePeer?.snapshot?.isPlaying == true else (isPlaying || (isLoading && playWhenReady))
+        get() = if (isRemotePlayback) remotePeer?.isPlaying == true else (isPlaying || (isLoading && playWhenReady))
         set(value) { isPlaying = value }
     var uiDuration: Long
-        get() = remotePeer?.snapshot?.let { it.queue.getOrNull(it.currentIndex)?.durationMs ?: 0L } ?: duration
+        get() = if (isRemotePlayback) remotePeer?.snapshot?.playbackDurationMs ?: 0L else duration
         set(value) { duration = value }
     var uiCurrentPosition: Long
-        get() = if (remotePeer?.snapshot != null) { if (isScrubbing) remoteScrubPosition else remotePosition } else currentPosition
-        set(value) { if (remotePeer?.snapshot != null) remoteScrubPosition = value else currentPosition = value }
+        get() = if (isRemotePlayback) { if (isScrubbing) remoteScrubPosition else remotePosition } else currentPosition
+        set(value) { if (isRemotePlayback) remoteScrubPosition = value else currentPosition = value }
     var uiQueueState: List<Track>
-        get() = remotePeer?.snapshot?.queue ?: queueState
+        get() = if (isRemotePlayback) com.alananasss.kittytune.data.sync.RemoteQueueArtwork.withCovers(remotePeer?.snapshot?.queue.orEmpty()) else queueState
         set(value) { queueState = value }
     var uiCurrentQueueIndex: Int
-        get() = remotePeer?.snapshot?.currentIndex ?: currentQueueIndex
+        get() = if (isRemotePlayback) remotePeer?.snapshot?.currentIndex ?: -1 else currentQueueIndex
         set(value) { currentQueueIndex = value }
     var uiShuffleEnabled: Boolean
         get() = remotePeer?.snapshot?.shuffleEnabled ?: shuffleEnabled
@@ -153,26 +163,76 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         get() = remotePeer?.snapshot?.repeatMode?.let { runCatching { RepeatMode.valueOf(it) }.getOrDefault(RepeatMode.NONE) } ?: repeatMode
         set(value) { repeatMode = value }
 
-    private fun routeRemote(action: String, value: Long = 0, value2: Long = 0): Boolean {
+    val uiPlaybackSpeed: Float
+        get() = if (isRemotePlayback) remotePeer?.snapshot?.playbackSpeed ?: 1f else effectsState.speed
+
+    val uiAiDetectionResult: AiDetectionManager.Result?
+        get() = aiVerdictFor(uiCurrentTrack)?.let {
+            AiDetectionManager.Result(it.score, it.isAi, AiDetectionManager.Status.DONE)
+        } ?: localAiResult.takeUnless { isRemotePlayback || it?.status == AiDetectionManager.Status.DONE }
+
+    private fun aiVerdictFor(track: Track?): ConnectAiVerdict? =
+        connectAiVerdict?.takeIf { it.first == track?.playbackKey() }?.second
+
+    private fun rememberAiVerdict(track: Track?, verdict: ConnectAiVerdict?) {
+        if (track != null && verdict != null && verdict.score in 0f..1f) {
+            connectAiVerdict = track.playbackKey() to verdict
+        }
+    }
+
+    internal fun remotePositionForLyrics(): Long =
+        if (isScrubbing) uiCurrentPosition else remotePeer?.position() ?: 0L
+
+    private fun routeRemote(action: String, value: Long = 0, value2: Long = 0, state: PlaybackSnapshot? = null): Boolean {
         if (applyingConnectCommand) return false
         val id = ConnectManager.selectedDevice.value ?: return false
-        ConnectManager.command(id, action, value, value2 = value2)
+        ConnectManager.command(id, action, value, state, value2, remotePeer?.takeIf { it.deviceId == id })
         return true
     }
 
     private fun observeConnectPlayer() {
+        viewModelScope.launch {
+            AiDetectionManager.result.collect { result ->
+                localAiResult = result
+                if (result?.status == AiDetectionManager.Status.DONE && ConnectManager.selectedDevice.value == null) {
+                    val track = currentTrack ?: return@collect
+                    rememberAiVerdict(track, ConnectAiVerdict(result.score, result.isAi))
+                    ConnectManager.publish(connectSnapshot())
+                }
+            }
+        }
         viewModelScope.launch {
             ConnectManager.feedback.collect { message ->
                 if (message.isNotBlank() && message != "✓") _uiEvent.emit(message)
             }
         }
         viewModelScope.launch {
+            DownloadManager.playlistEditEvents.collect { event ->
+                _uiEvent.emit(
+                    when (event) {
+                        is DownloadManager.PlaylistEditEvent.Full -> getString(R.string.playlist_full_tracks_not_added, event.rejected)
+                        is DownloadManager.PlaylistEditEvent.SyncFailed -> getString(R.string.playlist_sync_failed)
+                    }
+                )
+            }
+        }
+        viewModelScope.launch {
             combine(ConnectManager.peers, ConnectManager.selectedDevice, ConnectManager.visible) { peers, id, visible ->
                 Triple(id, id?.let(peers::get), visible)
             }.collect { (id, peer, visible) ->
-                if (id != null && isPlaying) MusicManager.player.pause()
+                val previousTrack = uiCurrentTrack
+                val previousDuration = uiDuration
+                remoteDeviceId = id
                 remotePeer = peer
+                peer?.snapshot?.let { remote ->
+                    viewModelScope.launch(Dispatchers.IO) {
+                        com.alananasss.kittytune.data.sync.RemoteQueueArtwork.fill(remote.queue, remote.currentIndex) { ids -> api.getTracksByIds(ids) }
+                    }
+                }
+                remotePosition = peer?.position() ?: 0L
+                if (id != null && MusicManager.player.isPlaying) MusicManager.player.pause()
                 val displayedTrack = uiCurrentTrack
+                rememberAiVerdict(peer?.track, peer?.snapshot?.aiVerdict)
                 val remoteLiked = peer?.snapshot?.isLiked
                 remoteTrackLiked = remoteLiked ?: (displayedTrack?.let { LikeRepository.isTrackLiked(it.id) } == true)
                 if (remoteLiked != null && displayedTrack != null) {
@@ -181,14 +241,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         if (remoteLiked) LikeRepository.addLike(displayedTrack) else LikeRepository.removeLike(displayedTrack.id)
                     }
                 }
-                val remoteSpeed = peer?.snapshot?.speed
-                if (remoteSpeed != null && ConnectManager.selectedDevice.value != null && effectsState.speed != remoteSpeed) {
-                    effectsState = effectsState.copy(speed = remoteSpeed)
-                    clearModifiedAudioFxPreset()
+                val learnedFullDuration = isRemotePlayback && previousDuration <= 45_000L && uiDuration > 45_000L &&
+                    (displayedTrack?.actualDurationMs ?: 0L) <= 45_000L
+                if (displayedTrack?.playbackKey() != previousTrack?.playbackKey() || learnedFullDuration) {
+                    loadLyrics(displayedTrack)
                 }
-                remotePosition = peer?.position() ?: 0L
                 remoteTicker?.cancel()
-                if (visible && peer?.connected == true && peer.snapshot?.isPlaying == true) {
+                if (visible && peer?.isPlaying == true) {
                     remoteTicker = viewModelScope.launch {
                         while (isActive) { if (!isScrubbing) remotePosition = peer.position(); delay(250) }
                     }
@@ -599,20 +658,59 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         private set
     var isLyricsTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled())
         private set
+    var lyricsFullScreenTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+    val anyTranslationEnabled: Boolean
+        get() = isLyricsTranslationEnabled || lyricsFullScreenTranslationEnabled || lyricsSidebarTranslationEnabled
+
     var lyricsTranslationLang by mutableStateOf(playerPrefs.getLyricsTranslationLang())
         private set
     var isRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled())
         private set
+    var lyricsFullScreenRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+    val anyRomanizationEnabled: Boolean
+        get() = isRomanizationEnabled || lyricsFullScreenRomanizationEnabled || lyricsSidebarRomanizationEnabled
+
     var isWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled())
         private set
+    var lyricsFullScreenWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var isAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled())
         private set
+    var lyricsFullScreenAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var isDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled())
         private set
+    var lyricsFullScreenDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var isSplitBackingVocalsEnabled by mutableStateOf(playerPrefs.getLyricsSplitBackingVocalsEnabled())
         private set
+    var lyricsFullScreenSplitBackingVocalsEnabled by mutableStateOf(playerPrefs.getLyricsSplitBackingVocalsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarSplitBackingVocalsEnabled by mutableStateOf(playerPrefs.getLyricsSplitBackingVocalsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var isRevealWordsEnabled by mutableStateOf(playerPrefs.getLyricsRevealWordsEnabled())
         private set
+    var lyricsFullScreenRevealWordsEnabled by mutableStateOf(playerPrefs.getLyricsRevealWordsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarRevealWordsEnabled by mutableStateOf(playerPrefs.getLyricsRevealWordsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var duetBlacklist by mutableStateOf(playerPrefs.getLyricsDuetBlacklist())
         private set
     var lyricsUiStyle by mutableStateOf(playerPrefs.getLyricsUiStyle())
@@ -621,15 +719,39 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         private set
     var lyricsLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled())
         private set
+    var lyricsFullScreenLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var lyricsBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor())
         private set
+    var lyricsFullScreenBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var lyricsGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor())
         private set
+    var lyricsFullScreenGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var lyricsFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth())
         private set
+    var lyricsFullScreenFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var lyricsLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing())
         private set
     var lyricsFont by mutableStateOf(playerPrefs.getLyricsFont())
+        private set
+    var lyricsFullScreenFont by mutableStateOf(playerPrefs.getLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarFont by mutableStateOf(playerPrefs.getLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
     var lyricsMode by mutableStateOf(LyricsMode.SYNCED)
     var rawPlainLyrics by mutableStateOf<String?>(null)
@@ -657,7 +779,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var lyricsSync by mutableStateOf(com.alananasss.kittytune.data.LyricsSync.NONE)
         private set
 
-    val lyricsOffset: Long get() = lyricsSync.offsetAt(currentPosition)
+    val lyricsOffset: Long get() = lyricsSync.offsetAt(uiCurrentPosition)
 
     var oneLineLyricsEnabled by mutableStateOf(playerPrefs.getOneLineLyricsEnabled())
     var fullPlayerCoverFeather by mutableStateOf(playerPrefs.getFullPlayerCoverFeather())
@@ -675,12 +797,42 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     /** Top-to-bottom fill animation for line-by-line lyrics (on/off toggle). */
     var lyricsSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled())
+    var lyricsFullScreenSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+
     /** What to show over long instrumental gaps in line-by-line lyrics (circle / note+wave / dots). */
     var instrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle())
+    var lyricsFullScreenInstrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarInstrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
 
     fun updateLyricsSweepEnabled(enabled: Boolean) {
         lyricsSweepEnabled = enabled
-        playerPrefs.setLyricsSweepEnabled(enabled)
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenSweepEnabled(enabled: Boolean) {
+        lyricsFullScreenSweepEnabled = enabled
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarSweepEnabled(enabled: Boolean) {
+        lyricsSidebarSweepEnabled = enabled
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+    }
+
+    fun updateInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        instrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, style)
+    }
+
+    fun updateLyricsFullScreenInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        lyricsFullScreenInstrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, style)
+    }
+
+    fun updateLyricsSidebarInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        lyricsSidebarInstrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, style)
     }
 
     var isPlainAutoScrollEnabled by mutableStateOf(true)
@@ -688,24 +840,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var trackAutoScrollSpeed by mutableStateOf<Float?>(null)
     val effectivePlainAutoScrollSpeed: Float get() = trackAutoScrollSpeed ?: plainAutoScrollSpeed
 
-    var lyricsFullScreenFontSize by mutableFloatStateOf(playerPrefs.getLyricsFontSize())
-    var lyricsSidebarFontSize by mutableFloatStateOf(playerPrefs.getLyricsFontSize())
+    var lyricsFullScreenFontSize by mutableFloatStateOf(playerPrefs.getLyricsFontSize(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarFontSize by mutableFloatStateOf(playerPrefs.getLyricsFontSize(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
     var lyricsFullScreenUiStyle by mutableStateOf(playerPrefs.getLyricsUiStyle())
     var lyricsSidebarUiStyle by mutableStateOf(playerPrefs.getLyricsUiStyle())
-    var lyricsFullScreenAlignment by mutableStateOf(playerPrefs.getLyricsAlignment())
-    var lyricsSidebarAlignment by mutableStateOf(playerPrefs.getLyricsAlignment())
+    var lyricsFullScreenAlignment by mutableStateOf(playerPrefs.getLyricsAlignment(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarAlignment by mutableStateOf(playerPrefs.getLyricsAlignment(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
     var lyricsFullScreenDisplayStyle by mutableStateOf(playerPrefs.getLyricsDisplayStyle())
     var lyricsSidebarDisplayStyle by mutableStateOf(playerPrefs.getLyricsDisplayStyle())
-    var lyricsFullScreenLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing())
-    var lyricsSidebarLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing())
-    var lyricsFullScreenHorizontalMargin by mutableFloatStateOf(playerPrefs.getLyricsHorizontalMargin())
-    var lyricsSidebarHorizontalMargin by mutableFloatStateOf(playerPrefs.getLyricsHorizontalMargin())
-    var lyricsFullScreenVerticalOffset by mutableFloatStateOf(playerPrefs.getLyricsVerticalOffset())
-    var lyricsSidebarVerticalOffset by mutableFloatStateOf(playerPrefs.getLyricsVerticalOffset())
-    var lyricsFullScreenActiveScale by mutableFloatStateOf(playerPrefs.getLyricsActiveScale())
-    var lyricsSidebarActiveScale by mutableFloatStateOf(playerPrefs.getLyricsActiveScale())
-    var lyricsFullScreenLineBlurEnabled by mutableStateOf(playerPrefs.getLyricsLineBlurEnabled())
-    var lyricsSidebarLineBlurEnabled by mutableStateOf(playerPrefs.getLyricsLineBlurEnabled())
+    var lyricsFullScreenLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+    var lyricsFullScreenHorizontalMargin by mutableFloatStateOf(playerPrefs.getLyricsHorizontalMargin(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarHorizontalMargin by mutableFloatStateOf(playerPrefs.getLyricsHorizontalMargin(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+    var lyricsFullScreenVerticalOffset by mutableFloatStateOf(playerPrefs.getLyricsVerticalOffset(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarVerticalOffset by mutableFloatStateOf(playerPrefs.getLyricsVerticalOffset(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+    var lyricsFullScreenActiveScale by mutableFloatStateOf(playerPrefs.getLyricsActiveScale(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarActiveScale by mutableFloatStateOf(playerPrefs.getLyricsActiveScale(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+    var lyricsFullScreenLineBlurEnabled by mutableStateOf(playerPrefs.getLyricsLineBlurEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+    var lyricsSidebarLineBlurEnabled by mutableStateOf(playerPrefs.getLyricsLineBlurEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
     var fullPlayerScreensaverEnabled by mutableStateOf(false)
 
     val lyricsSplitBackingVocals: Boolean get() = isSplitBackingVocalsEnabled
@@ -1216,12 +1368,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 if (MusicManager.playWhenReadyRequested) {
                     playWhenReady = true
                     startProgressUpdate()
-                    SoundCloudTelemetryTracker.onTrackResumed(currentPosition)
+                    SoundCloudTelemetryTracker.onPlaying(currentPosition)
                 } else {
                     try { player.pause() } catch (_: Exception) {}
                 }
             } else {
-                SoundCloudTelemetryTracker.onTrackPaused(currentPosition)
+                // Same stop reasons as the official app: the end of the track is reported by
+                // STATE_ENDED, a stall while the user still wants audio is a buffer underrun.
+                val playerState = MusicManager.player.playbackState
+                when {
+                    playerState == Player.STATE_ENDED -> Unit
+                    playerState == Player.STATE_BUFFERING && MusicManager.player.playWhenReady ->
+                        SoundCloudTelemetryTracker.onPaused(currentPosition, SoundCloudTelemetryTracker.StopReason.BUFFERING)
+                    else -> SoundCloudTelemetryTracker.onPaused(currentPosition)
+                }
             }
             saveStateAsync(saveQueue = false)
         }
@@ -1264,11 +1424,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     currentPosition = it
                     pendingSeekPosition = null
                 }
+                ConnectManager.publish(connectSnapshot())
             }
             if (state == Player.STATE_BUFFERING) isLoading = true
 
             if (state == Player.STATE_ENDED) {
-                SoundCloudTelemetryTracker.onTrackCompleted()
+                SoundCloudTelemetryTracker.onTrackCompleted(
+                    hasNext = repeatMode != RepeatMode.NONE || currentQueueIndex < _queue.size - 1
+                )
                 AchievementManager.increment("no_skip_50")
                 incrementPlayCount()
                 flushListenSession(
@@ -1304,6 +1467,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         @UnstableApi
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             Log.e("PlayerViewModel", "ExoPlayer error: ${error.errorCodeName}", error)
+            SoundCloudTelemetryTracker.onPlaybackError(currentPosition)
 
             val cause = error.cause
             val isAuthError = cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException &&
@@ -1636,13 +1800,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      */
     private fun observeArtworkColors() {
         viewModelScope.launch {
-            snapshotFlow { currentTrack }
+            snapshotFlow { uiCurrentTrack }
                 .distinctUntilChangedBy { it?.fullResArtwork }
-                .collect { track ->
-                    val artworkColors =
-                        com.alananasss.kittytune.ui.theme.CoverSeed.extractColors(context, track?.fullResArtwork)
+                .collectLatest { track ->
+                    val url = track?.fullResArtwork
+                    val cached = com.alananasss.kittytune.ui.theme.CoverSeed.cachedColors(url)
+                    val artworkColors = cached
+                        ?: com.alananasss.kittytune.ui.theme.CoverSeed.extractColors(context, url)
                     com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = artworkColors.seedColor
                     com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = artworkColors.meshColors
+                    val nightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                    backgroundColor = Color(
+                        if (nightMode == Configuration.UI_MODE_NIGHT_YES) artworkColors.darkPlayerColor
+                        else artworkColors.lightPlayerColor,
+                    )
                 }
         }
     }
@@ -1821,7 +1992,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             MusicManager.trackUpdatedFlow.collect { updatedTrack ->
                 if (currentTrack?.id == updatedTrack.id) {
                     currentTrack = updatedTrack
-                    updatePlayerColors(updatedTrack)
+                    cachePlayerArtwork(updatedTrack)
                 }
                 val idx = _queue.indexOfFirst { it.id == updatedTrack.id }
                 if (idx != -1) {
@@ -1921,10 +2092,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 return@trackChangeHandler
             }
 
-            showInlineLyrics = false
-            lyricsLines.clear()
-            MusicManager.currentLyricsFlow.value = emptyList()
-            rawPlainLyrics = null
+            if (!isRemotePlayback) {
+                showInlineLyrics = false
+                lyricsLines.clear()
+                MusicManager.currentLyricsFlow.value = emptyList()
+                rawPlainLyrics = null
+            }
 
             val expectedTrackId = _queue.getOrNull(currentQueueIndex)?.id
             if (expectedTrackId != null && expectedTrackId != newTrack.id) {
@@ -1948,7 +2121,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             currentTrack = finalTrack
             MusicManager.currentTrack = finalTrack
 
-            updatePlayerColors(finalTrack)
+            cachePlayerArtwork(finalTrack)
 
             viewModelScope.launch {
                 isLiked = LikeRepository.isTrackLiked(finalTrack.id)
@@ -2119,6 +2292,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun onCleared() {
         remoteTicker?.cancel()
         remoteVolumeJob?.cancel()
+        ConnectManager.releaseRenderer(::connectSnapshot)
         super.onCleared()
         // The listen in progress is written here rather than dropped. This is the ending that used to lose
         // the most: an app swiped away mid-album recorded nothing at all (issue #33).
@@ -2210,65 +2384,150 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     fun togglePreciseLyricsSearch(enabled: Boolean) {
         isPreciseLyricsSearchEnabled = enabled
         playerPrefs.setPreciseLyricsSearchEnabled(enabled)
-        currentTrack?.let { loadLyrics(it) }
+        uiCurrentTrack?.let { loadLyrics(it) }
     }
 
     fun updateLyricsProvider(provider: com.alananasss.kittytune.ui.player.LyricsProvider) {
         lyricsProvider = provider; playerPrefs.setLyricsProvider(provider); reloadLyrics()
     }
 
-    fun toggleLyricsTranslation(enabled: Boolean) {
-        isLyricsTranslationEnabled = enabled
-        playerPrefs.setLyricsTranslationEnabled(enabled)
+    private fun refreshTranslationState() {
         lyricsRevision++
-        if (enabled && lyricsLines.isNotEmpty()) {
+        if (anyTranslationEnabled && lyricsLines.isNotEmpty()) {
             fetchTranslationsForCurrentLines(lyricsTranslationLang)
         }
+    }
+
+    fun toggleLyricsTranslation(enabled: Boolean) {
+        isLyricsTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        refreshTranslationState()
+    }
+
+    fun toggleFullScreenLyricsTranslation(enabled: Boolean) {
+        lyricsFullScreenTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        refreshTranslationState()
+    }
+
+    fun toggleSidebarLyricsTranslation(enabled: Boolean) {
+        lyricsSidebarTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+        refreshTranslationState()
     }
 
     fun updateLyricsTranslationLang(lang: String) {
         lyricsTranslationLang = lang
         playerPrefs.setLyricsTranslationLang(lang)
         lyricsRevision++
-        if (isLyricsTranslationEnabled && lyricsLines.isNotEmpty()) {
+        if (anyTranslationEnabled && lyricsLines.isNotEmpty()) {
             fetchTranslationsForCurrentLines(lang)
         }
     }
 
     fun setLyricsTranslationLanguage(lang: String) = updateLyricsTranslationLang(lang)
 
-    fun toggleRomanization(enabled: Boolean) {
-        isRomanizationEnabled = enabled
-        playerPrefs.setLyricsRomanizationEnabled(enabled)
+    private fun refreshRomanizationState() {
         lyricsRevision++
-        if (enabled && lyricsLines.isNotEmpty()) {
+        if (anyRomanizationEnabled && lyricsLines.isNotEmpty()) {
             fetchRomanizationForCurrentLines()
         }
     }
 
+    fun toggleRomanization(enabled: Boolean) {
+        isRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        refreshRomanizationState()
+    }
+
+    fun toggleFullScreenRomanization(enabled: Boolean) {
+        lyricsFullScreenRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        refreshRomanizationState()
+    }
+
+    fun toggleSidebarRomanization(enabled: Boolean) {
+        lyricsSidebarRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+        refreshRomanizationState()
+    }
+
     fun toggleWordSync(enabled: Boolean) {
         isWordSyncEnabled = enabled
-        playerPrefs.setLyricsWordSyncEnabled(enabled)
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun toggleFullScreenWordSync(enabled: Boolean) {
+        lyricsFullScreenWordSyncEnabled = enabled
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun toggleSidebarWordSync(enabled: Boolean) {
+        lyricsSidebarWordSyncEnabled = enabled
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun toggleAppleMusicEffect(enabled: Boolean) {
         isAppleMusicEffectEnabled = enabled
-        playerPrefs.setLyricsAppleEffectEnabled(enabled)
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun toggleFullScreenAppleMusicEffect(enabled: Boolean) {
+        lyricsFullScreenAppleMusicEffectEnabled = enabled
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun toggleSidebarAppleMusicEffect(enabled: Boolean) {
+        lyricsSidebarAppleMusicEffectEnabled = enabled
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun toggleDuetView(enabled: Boolean) {
         isDuetViewEnabled = enabled
-        playerPrefs.setLyricsDuetViewEnabled(enabled)
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        if (enabled) currentTrack?.let { refineLyricVoices(it) }
+    }
+
+    fun toggleFullScreenDuetView(enabled: Boolean) {
+        lyricsFullScreenDuetViewEnabled = enabled
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        if (enabled) currentTrack?.let { refineLyricVoices(it) }
+    }
+
+    fun toggleSidebarDuetView(enabled: Boolean) {
+        lyricsSidebarDuetViewEnabled = enabled
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+        if (enabled) currentTrack?.let { refineLyricVoices(it) }
     }
 
     fun toggleSplitBackingVocals(enabled: Boolean) {
         isSplitBackingVocalsEnabled = enabled
-        playerPrefs.setLyricsSplitBackingVocalsEnabled(enabled)
+        playerPrefs.setLyricsSplitBackingVocalsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenSplitBackingVocals(enabled: Boolean) {
+        lyricsFullScreenSplitBackingVocalsEnabled = enabled
+        playerPrefs.setLyricsSplitBackingVocalsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarSplitBackingVocals(enabled: Boolean) {
+        lyricsSidebarSplitBackingVocalsEnabled = enabled
+        playerPrefs.setLyricsSplitBackingVocalsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun toggleRevealWords(enabled: Boolean) {
         isRevealWordsEnabled = enabled
-        playerPrefs.setLyricsRevealWordsEnabled(enabled)
+        playerPrefs.setLyricsRevealWordsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenRevealWords(enabled: Boolean) {
+        lyricsFullScreenRevealWordsEnabled = enabled
+        playerPrefs.setLyricsRevealWordsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarRevealWords(enabled: Boolean) {
+        lyricsSidebarRevealWordsEnabled = enabled
+        playerPrefs.setLyricsRevealWordsEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun isTrackDuetBlacklisted(trackId: Long): Boolean = duetBlacklist.contains(trackId.toString())
@@ -2279,54 +2538,101 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         duetBlacklist = playerPrefs.getLyricsDuetBlacklist()
     }
 
-    fun isDuetActiveForTrack(track: Track?): Boolean =
-        isDuetViewEnabled && (track == null || !isTrackDuetBlacklisted(track.id))
+    fun isDuetActiveForTrack(track: Track?, isFullScreen: Boolean = false, isSidebar: Boolean = false): Boolean =
+        duetViewEnabledFor(isFullScreen, isSidebar) && (track == null || !isTrackDuetBlacklisted(track.id))
 
     fun updateLyricsUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsUiStyle = style
-        playerPrefs.setLyricsUiStyle(style)
+        lyricsUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsLineBlurEnabled(enabled: Boolean) {
         lyricsLineBlurEnabled = enabled
-        playerPrefs.setLyricsLineBlurEnabled(enabled)
+        playerPrefs.setLyricsLineBlurEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
     }
 
     fun updateLyricsLrcBounceEnabled(enabled: Boolean) {
         lyricsLrcBounceEnabled = enabled
-        playerPrefs.setLyricsLrcBounceEnabled(enabled)
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenLrcBounceEnabled(enabled: Boolean) {
+        lyricsFullScreenLrcBounceEnabled = enabled
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarLrcBounceEnabled(enabled: Boolean) {
+        lyricsSidebarLrcBounceEnabled = enabled
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun updateLyricsBounceFactor(factor: Float) {
         lyricsBounceFactor = factor
-        playerPrefs.setLyricsBounceFactor(factor)
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, factor)
+    }
+
+    fun updateLyricsFullScreenBounceFactor(factor: Float) {
+        lyricsFullScreenBounceFactor = factor
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, factor)
+    }
+
+    fun updateLyricsSidebarBounceFactor(factor: Float) {
+        lyricsSidebarBounceFactor = factor
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, factor)
     }
 
     fun updateLyricsGlowFactor(factor: Float) {
         lyricsGlowFactor = factor
-        playerPrefs.setLyricsGlowFactor(factor)
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, factor)
+    }
+
+    fun updateLyricsFullScreenGlowFactor(factor: Float) {
+        lyricsFullScreenGlowFactor = factor
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, factor)
+    }
+
+    fun updateLyricsSidebarGlowFactor(factor: Float) {
+        lyricsSidebarGlowFactor = factor
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, factor)
     }
 
     fun updateLyricsFillTransitionWidth(width: Float) {
         lyricsFillTransitionWidth = width
-        playerPrefs.setLyricsFillTransitionWidth(width)
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, width)
+    }
+
+    fun updateLyricsFullScreenFillTransitionWidth(width: Float) {
+        lyricsFullScreenFillTransitionWidth = width
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, width)
+    }
+
+    fun updateLyricsSidebarFillTransitionWidth(width: Float) {
+        lyricsSidebarFillTransitionWidth = width
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, width)
     }
 
     fun updateLyricsLineSpacing(spacing: Float) {
         lyricsLineSpacing = spacing
-        playerPrefs.setLyricsLineSpacing(spacing)
+        playerPrefs.setLyricsLineSpacing(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, spacing)
     }
 
     fun updateLyricsFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
         lyricsFont = font
-        playerPrefs.setLyricsFont(font)
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, font)
+    }
+
+    fun updateLyricsFullScreenFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
+        lyricsFullScreenFont = font
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, font)
+    }
+
+    fun updateLyricsSidebarFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
+        lyricsSidebarFont = font
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, font)
     }
 
     fun updateLyricsSplitBackingVocals(enabled: Boolean) = toggleSplitBackingVocals(enabled)
-    fun updateLyricsRevealWords(enabled: Boolean) {
-        isRevealWordsEnabled = enabled
-        playerPrefs.setLyricsRevealWordsEnabled(enabled)
-    }
+    fun updateLyricsRevealWords(enabled: Boolean) = toggleRevealWords(enabled)
 
     fun setTrackAutoScrollSpeed(speed: Float) { trackAutoScrollSpeed = speed.coerceIn(0.25f, 4.0f) }
     fun clearTrackAutoScrollSpeed() { trackAutoScrollSpeed = null }
@@ -2374,30 +2680,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     fun updateLyricsDisplayStyle(style: com.alananasss.kittytune.data.local.LyricsDisplayStyle) {
         lyricsDisplayStyle = style
-        lyricsFullScreenDisplayStyle = style
-        lyricsSidebarDisplayStyle = style
         playerPrefs.setLyricsDisplayStyle(style)
     }
 
     fun updateLyricsHorizontalMargin(margin: Float) {
         lyricsHorizontalMargin = margin
-        lyricsFullScreenHorizontalMargin = margin
-        lyricsSidebarHorizontalMargin = margin
-        playerPrefs.setLyricsHorizontalMargin(margin)
+        playerPrefs.setLyricsHorizontalMargin(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, margin)
     }
 
     fun updateLyricsVerticalOffset(offset: Float) {
         lyricsVerticalOffset = offset
-        lyricsFullScreenVerticalOffset = offset
-        lyricsSidebarVerticalOffset = offset
-        playerPrefs.setLyricsVerticalOffset(offset)
+        playerPrefs.setLyricsVerticalOffset(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, offset)
     }
 
     fun updateLyricsActiveScale(scale: Float) {
         lyricsActiveScale = scale
-        lyricsFullScreenActiveScale = scale
-        lyricsSidebarActiveScale = scale
-        playerPrefs.setLyricsActiveScale(scale)
+        playerPrefs.setLyricsActiveScale(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, scale)
     }
 
     fun updateLyricsWheelLines(lines: Float) {
@@ -2411,92 +2709,216 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     fun updateLyricsFullScreenFontSize(size: Float) {
         lyricsFullScreenFontSize = size
-        updateLyricsFontSize(size)
+        playerPrefs.setLyricsFontSize(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, size)
     }
 
     fun updateLyricsSidebarFontSize(size: Float) {
         lyricsSidebarFontSize = size
-        updateLyricsFontSize(size)
+        playerPrefs.setLyricsFontSize(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, size)
     }
 
     fun updateLyricsFullScreenUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsFullScreenUiStyle = style
-        updateLyricsUiStyle(style)
+        lyricsFullScreenUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsSidebarUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsSidebarUiStyle = style
-        updateLyricsUiStyle(style)
+        lyricsSidebarUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsFullScreenAlignment(alignment: com.alananasss.kittytune.data.local.LyricsAlignment) {
         lyricsFullScreenAlignment = alignment
-        updateLyricsAlignment(alignment)
+        playerPrefs.setLyricsAlignment(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, alignment)
     }
 
     fun updateLyricsSidebarAlignment(alignment: com.alananasss.kittytune.data.local.LyricsAlignment) {
         lyricsSidebarAlignment = alignment
-        updateLyricsAlignment(alignment)
+        playerPrefs.setLyricsAlignment(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, alignment)
     }
 
     fun updateLyricsFullScreenDisplayStyle(style: com.alananasss.kittytune.data.local.LyricsDisplayStyle) {
         lyricsFullScreenDisplayStyle = style
-        updateLyricsDisplayStyle(style)
     }
 
     fun updateLyricsSidebarDisplayStyle(style: com.alananasss.kittytune.data.local.LyricsDisplayStyle) {
         lyricsSidebarDisplayStyle = style
-        updateLyricsDisplayStyle(style)
     }
 
     fun updateLyricsFullScreenLineSpacing(spacing: Float) {
         lyricsFullScreenLineSpacing = spacing
-        updateLyricsLineSpacing(spacing)
+        playerPrefs.setLyricsLineSpacing(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, spacing)
     }
 
     fun updateLyricsSidebarLineSpacing(spacing: Float) {
         lyricsSidebarLineSpacing = spacing
-        updateLyricsLineSpacing(spacing)
+        playerPrefs.setLyricsLineSpacing(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, spacing)
     }
 
     fun updateLyricsFullScreenHorizontalMargin(margin: Float) {
         lyricsFullScreenHorizontalMargin = margin
-        updateLyricsHorizontalMargin(margin)
+        playerPrefs.setLyricsHorizontalMargin(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, margin)
     }
 
     fun updateLyricsSidebarHorizontalMargin(margin: Float) {
         lyricsSidebarHorizontalMargin = margin
-        updateLyricsHorizontalMargin(margin)
+        playerPrefs.setLyricsHorizontalMargin(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, margin)
     }
 
     fun updateLyricsFullScreenVerticalOffset(offset: Float) {
         lyricsFullScreenVerticalOffset = offset
-        updateLyricsVerticalOffset(offset)
+        playerPrefs.setLyricsVerticalOffset(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, offset)
     }
 
     fun updateLyricsSidebarVerticalOffset(offset: Float) {
         lyricsSidebarVerticalOffset = offset
-        updateLyricsVerticalOffset(offset)
+        playerPrefs.setLyricsVerticalOffset(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, offset)
     }
 
     fun updateLyricsFullScreenActiveScale(scale: Float) {
         lyricsFullScreenActiveScale = scale
-        updateLyricsActiveScale(scale)
+        playerPrefs.setLyricsActiveScale(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, scale)
     }
 
     fun updateLyricsSidebarActiveScale(scale: Float) {
         lyricsSidebarActiveScale = scale
-        updateLyricsActiveScale(scale)
+        playerPrefs.setLyricsActiveScale(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, scale)
     }
 
     fun updateLyricsFullScreenLineBlurEnabled(enabled: Boolean) {
         lyricsFullScreenLineBlurEnabled = enabled
-        updateLyricsLineBlurEnabled(enabled)
+        playerPrefs.setLyricsLineBlurEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
     }
 
     fun updateLyricsSidebarLineBlurEnabled(enabled: Boolean) {
         lyricsSidebarLineBlurEnabled = enabled
-        updateLyricsLineBlurEnabled(enabled)
+        playerPrefs.setLyricsLineBlurEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+    }
+
+    fun lyricsFontFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFont
+        isSidebar -> lyricsSidebarFont
+        else -> lyricsFont
+    }
+
+    fun fontSizeFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFontSize
+        isSidebar -> lyricsSidebarFontSize
+        else -> lyricsFontSize
+    }
+
+    fun alignmentFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenAlignment
+        isSidebar -> lyricsSidebarAlignment
+        else -> lyricsAlignment
+    }
+
+    fun lineBlurFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLineBlurEnabled
+        isSidebar -> lyricsSidebarLineBlurEnabled
+        else -> lyricsLineBlurEnabled
+    }
+
+    fun lineSpacingFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLineSpacing
+        isSidebar -> lyricsSidebarLineSpacing
+        else -> lyricsLineSpacing
+    }
+
+    fun activeScaleFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenActiveScale
+        isSidebar -> lyricsSidebarActiveScale
+        else -> lyricsActiveScale
+    }
+
+    fun horizontalMarginFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenHorizontalMargin
+        isSidebar -> lyricsSidebarHorizontalMargin
+        else -> lyricsHorizontalMargin
+    }
+
+    fun verticalOffsetFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenVerticalOffset
+        isSidebar -> lyricsSidebarVerticalOffset
+        else -> lyricsVerticalOffset
+    }
+
+    fun wordSyncEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenWordSyncEnabled
+        isSidebar -> lyricsSidebarWordSyncEnabled
+        else -> isWordSyncEnabled
+    }
+
+    fun appleMusicEffectEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenAppleMusicEffectEnabled
+        isSidebar -> lyricsSidebarAppleMusicEffectEnabled
+        else -> isAppleMusicEffectEnabled
+    }
+
+    fun duetViewEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenDuetViewEnabled
+        isSidebar -> lyricsSidebarDuetViewEnabled
+        else -> isDuetViewEnabled
+    }
+
+    fun splitBackingVocalsFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenSplitBackingVocalsEnabled
+        isSidebar -> lyricsSidebarSplitBackingVocalsEnabled
+        else -> isSplitBackingVocalsEnabled
+    }
+
+    fun revealWordsFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenRevealWordsEnabled
+        isSidebar -> lyricsSidebarRevealWordsEnabled
+        else -> isRevealWordsEnabled
+    }
+
+    fun sweepEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenSweepEnabled
+        isSidebar -> lyricsSidebarSweepEnabled
+        else -> lyricsSweepEnabled
+    }
+
+    fun instrumentalIndicatorStyleFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenInstrumentalIndicatorStyle
+        isSidebar -> lyricsSidebarInstrumentalIndicatorStyle
+        else -> instrumentalIndicatorStyle
+    }
+
+    fun lrcBounceEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLrcBounceEnabled
+        isSidebar -> lyricsSidebarLrcBounceEnabled
+        else -> lyricsLrcBounceEnabled
+    }
+
+    fun bounceFactorFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenBounceFactor
+        isSidebar -> lyricsSidebarBounceFactor
+        else -> lyricsBounceFactor
+    }
+
+    fun glowFactorFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenGlowFactor
+        isSidebar -> lyricsSidebarGlowFactor
+        else -> lyricsGlowFactor
+    }
+
+    fun fillTransitionWidthFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFillTransitionWidth
+        isSidebar -> lyricsSidebarFillTransitionWidth
+        else -> lyricsFillTransitionWidth
+    }
+
+    fun translationEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenTranslationEnabled
+        isSidebar -> lyricsSidebarTranslationEnabled
+        else -> isLyricsTranslationEnabled
+    }
+
+    fun romanizationEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenRomanizationEnabled
+        isSidebar -> lyricsSidebarRomanizationEnabled
+        else -> isRomanizationEnabled
     }
 
     fun resetLyricsTypography(isFullScreen: Boolean, isSidebar: Boolean = false) {
@@ -2651,20 +3073,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * the answer, and prefetches the next track so the lyrics are on screen the moment it starts rather than
      * ten seconds in.
      */
-    private fun loadLyrics(track: Track) {
+    private fun loadLyrics(displayedTrack: Track?) {
+        if (displayedTrack?.playbackKey() != uiCurrentTrack?.playbackKey()) return
+        val track = displayedTrack?.let {
+            if (isRemotePlayback && uiDuration > it.actualDurationMs) it.copy(fullDuration = uiDuration) else it
+        }
         lyricsJob?.cancel()
         lyricsLines.clear()
         MusicManager.currentLyricsFlow.value = emptyList()
         lyricsSync = com.alananasss.kittytune.data.LyricsSync.NONE
         MusicManager.lyricsOffsetMs = 0L
         showLyricsOffsetControls = false
-        isLyricsLoading = true
+        isLyricsLoading = track != null
         isSearchingLyrics = false
         rawPlainLyrics = null
         lyricsSelection = null
         hasManualLyricsSelection = false
         lastFetchedMxmTrackId = null
-        if (lyricSearchTrackId != track.id) {
+        if (lyricSearchTrackId != track?.id || track == null) {
             manualLyricSearchJob?.cancel()
             pendingLyricSources.clear()
             manualSearchGeneration++
@@ -2673,6 +3099,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             isManualSearchLoading = false
         }
 
+        if (track == null) {
+            manualSearchQuery = ""
+            return
+        }
         val effectiveArtist = track.displayArtist.ifBlank { track.user?.username.orEmpty() }
         val (parsedArtist, parsedTitle) = parseArtistAndTitle(track.title ?: "", effectiveArtist)
         val queries = generateSearchQueries(track.title ?: "", effectiveArtist, track.user?.username)
@@ -2682,7 +3112,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val savedSync = com.alananasss.kittytune.data.LyricsOffsetRepository.get(track.id)
             withContext(Dispatchers.Main) {
                 lyricsSync = savedSync
-                MusicManager.lyricsOffsetMs = savedSync.offsetAt(currentPosition)
+                MusicManager.lyricsOffsetMs = savedSync.offsetAt(uiCurrentPosition)
             }
 
             val variant = currentLyricsVariant()
@@ -2744,8 +3174,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun currentLyricsVariant() = LyricsVariant(
         providerPreference = lyricsProvider.name,
         translationLang =
-            if (playerPrefs.getLyricsTranslationEnabled()) playerPrefs.getLyricsTranslationLang() else null,
-        romanized = isRomanizationEnabled,
+            if (anyTranslationEnabled) playerPrefs.getLyricsTranslationLang() else null,
+        romanized = anyRomanizationEnabled,
     )
 
     /** A resolved lookup, ready either to be shown or to be parked in the cache. */
@@ -2795,24 +3225,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         lyricsSelection = payload
         lastFetchedMxmTrackId = payload.resultId?.toLongOrNull()
             .takeIf { payload.provider == PreferredLyricsProvider.MUSIXMATCH.name && !payload.noLyrics }
-        val tr = currentTrack
+        val tr = uiCurrentTrack
         if (tr != null) {
             refineLyricVoices(tr)
             if (preloadOptions) searchLyricsInBackground(tr, manualSearchQuery)
         }
 
-        if (isLyricsTranslationEnabled && lyricsLines.isNotEmpty() && lyricsLines.none { !it.translation.isNullOrBlank() }) {
+        if (anyTranslationEnabled && lyricsLines.isNotEmpty() && lyricsLines.none { !it.translation.isNullOrBlank() }) {
             fetchTranslationsForCurrentLines(lyricsTranslationLang)
         }
-        if (isRomanizationEnabled && lyricsLines.isNotEmpty() && lyricsLines.none { !it.romanization.isNullOrBlank() }) {
+        if (anyRomanizationEnabled && lyricsLines.isNotEmpty() && lyricsLines.none { !it.romanization.isNullOrBlank() }) {
             fetchRomanizationForCurrentLines()
         }
     }
 
     // --- Genius duet voices --------------------------------------------------------------------------
 
-    /** Who sings each line, per track, as worked out from Genius: an empty list when Genius could not tell. */
-    private val lyricVoicesCache = com.alananasss.kittytune.core.BoundedCache<Long, List<LyricSinger>>(64)
+    /** Genius attributes voices to a particular recording and sequence of lead lyrics. */
+    private val lyricVoicesCache = com.alananasss.kittytune.core.BoundedCache<Pair<PlaybackTrackKey, List<String?>>, List<LyricSinger>>(64)
     private var lyricVoicesJob: Job? = null
 
     /**
@@ -2824,13 +3254,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      */
     private fun refineLyricVoices(track: Track) {
         lyricVoicesJob?.cancel()
-        if (!isDuetViewEnabled || lyricsLines.isEmpty()) return
+        if (lyricsLines.isEmpty() || isTrackDuetBlacklisted(track.id)) return
+        if (!isDuetViewEnabled && !lyricsFullScreenDuetViewEnabled && !lyricsSidebarDuetViewEnabled) return
         val lines = lyricsLines.toList()
+        val trackKey = track.playbackKey()
         lyricVoicesJob = viewModelScope.launch(Dispatchers.IO) {
-            val voices = lyricVoicesCache[track.id] ?: findLyricVoices(track, lines).also { lyricVoicesCache[track.id] = it }
+            val key = trackKey to lines.map { line -> line.text.takeIf { line.isLeadVocal() } }
+            val voices = lyricVoicesCache[key] ?: findLyricVoices(track, lines).also { lyricVoicesCache[key] = it }
             if (voices.size != lines.size) return@launch
             withContext(Dispatchers.Main) {
-                if (currentTrack?.id != track.id || lyricsLines.toList() != lines) return@withContext
+                if (uiCurrentTrack?.playbackKey() != track.playbackKey() || lyricsLines.toList() != lines) return@withContext
                 val voiced = lines.mapIndexed { i, line -> line.copy(singer = voices[i], agent = null) }
                 lyricsLines.clear()
                 lyricsLines.addAll(voiced)
@@ -2847,7 +3280,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val target = LyricsMatcher.Target(
             title = songTitle,
             artist = artist,
-            durationMs = track.durationMs ?: 0L,
+            durationMs = track.actualDurationMs,
             alternativeArtists = listOfNotNull(track.displayArtist, track.user?.username).filter { it.isNotBlank() },
         )
         val hit = com.alananasss.kittytune.data.network.GeniusClient.search("$songTitle $artist".trim())
@@ -2946,12 +3379,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     duration = (trackDurationMs / 1000).toInt(),
                 )
                 val raw = result.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
-                val parsed = LyricsUtils.parseLyricsContent(raw, trackDurationMs)
+                val lineSynced = if (prefProvider == PreferredLyricsProvider.LRCLIB) {
+                    parseLrcLibLyrics(raw, null, null, trackDurationMs)
+                } else null
+                val parsed = lineSynced?.lines ?: LyricsUtils.parseLyricsContent(raw, trackDurationMs)
+                if (lineSynced != null && lineSynced.rawContent == null) continue
                 // A TTML payload that failed to parse is unusable: showing the raw <tt> markup
                 // is worse than letting the next provider answer.
                 if (parsed.isEmpty() && LyricsUtils.looksLikeTtml(raw)) continue
                 val instrumental = ManualLyricsSearch.isInstrumental(raw, parsed)
-                val plain = if (parsed.isEmpty() && !instrumental) raw else null
+                val plain = if (instrumental) null else lineSynced?.plain ?: raw.takeIf { parsed.isEmpty() }
                 val matchScore = LyricsMatcher.score(candTitle, candArtist, (trackDurationMs / 1000.0), target)
                 val titleSim = LyricsMatcher.titleSimilarity(candTitle, target)
                 return LyricsCandidate(
@@ -3136,15 +3573,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 val instrumental = result.instrumental &&
                     LyricsMatcher.titleSimilarity(result.name, target) >= LyricsMatcher.CONFIDENT_MATCH &&
                     LyricsMatcher.artistSimilarity(result.artistName, target) >= LyricsMatcher.CONFIDENT_MATCH
-                val lines = result.syncedLyrics
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { LyricsUtils.parseLyricsContent(it, trackDurationMs) }
-                    ?: emptyList()
+                val parsed = result.parseLyrics(trackDurationMs)
                 val candTitle = result.name
                 val titleSim = LyricsMatcher.titleSimilarity(candTitle, target)
                 LyricsCandidate(
-                    lines = if (result.instrumental) emptyList() else lines,
-                    plain = result.plainLyrics.takeUnless { result.instrumental },
+                    lines = parsed.lines,
+                    plain = parsed.plain,
                     provider = "LRCLIB",
                     resultId = result.id.toString(),
                     instrumental = instrumental,
@@ -3291,12 +3725,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
 
     fun reloadLyrics() {
-        currentTrack?.let { loadLyrics(it) }
+        uiCurrentTrack?.let { loadLyrics(it) }
     }
 
     fun loadCustomLyrics(content: String) {
         viewModelScope.launch {
-            val trackDuration = currentTrack?.actualDurationMs ?: 0L
+            val trackDuration = uiCurrentTrack?.actualDurationMs ?: 0L
             lyricsJob?.cancel()
             hasManualLyricsSelection = true
             val resultLines = LyricsUtils.parseLyricsContent(content, trackDuration)
@@ -3322,7 +3756,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     /** Nudges the offset here: the single one, or with two points the one nearer the playhead. */
     fun adjustLyricsOffset(amount: Long) {
-        updateLyricsSync(lyricsSync.adjustedAt(currentPosition, amount))
+        updateLyricsSync(lyricsSync.adjustedAt(uiCurrentPosition, amount))
     }
 
     fun resetLyricsOffset() {
@@ -3331,7 +3765,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     /** Puts the first sync point at the playhead, keeping the offset the lyrics have there. */
     fun pinLyricsSyncStart() {
-        updateLyricsSync(lyricsSync.withStartAt(currentPosition))
+        updateLyricsSync(lyricsSync.withStartAt(uiCurrentPosition))
     }
 
     /**
@@ -3339,42 +3773,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * first one or the two would make the lyrics drift implausibly fast.
      */
     fun pinLyricsSyncEnd(): Boolean {
-        val pinned = lyricsSync.withEndAt(currentPosition) ?: return false
+        val pinned = lyricsSync.withEndAt(uiCurrentPosition) ?: return false
         updateLyricsSync(pinned)
         return true
     }
 
     /** Back to a single offset, the one the lyrics have at the playhead. */
     fun clearLyricsSyncEnd() {
-        updateLyricsSync(lyricsSync.singleAt(currentPosition))
+        updateLyricsSync(lyricsSync.singleAt(uiCurrentPosition))
     }
 
     private fun updateLyricsSync(sync: com.alananasss.kittytune.data.LyricsSync) {
         lyricsSync = sync
-        MusicManager.lyricsOffsetMs = sync.offsetAt(currentPosition)
-        val trackId = currentTrack?.id ?: return
+        MusicManager.lyricsOffsetMs = sync.offsetAt(uiCurrentPosition)
+        val trackId = uiCurrentTrack?.id ?: return
         viewModelScope.launch(Dispatchers.IO) {
             com.alananasss.kittytune.data.LyricsOffsetRepository.put(trackId, sync)
         }
     }
 
     private suspend fun processLyricsResponse(response: LrcLibResponse?, trackDuration: Long) {
-        val resultLines = when {
-            response == null -> emptyList()
-            !response.syncedLyrics.isNullOrEmpty() -> LyricsUtils.parseLyricsContent(
-                response.syncedLyrics,
-                trackDuration
-            )
-
-            else -> emptyList()
-        }
+        val parsed = response?.parseLyrics(trackDuration)
+        val resultLines = parsed?.lines.orEmpty()
 
         withContext(Dispatchers.Main) {
             lyricsLines.clear()
             lyricsLines.addAll(resultLines)
 
-            rawPlainLyrics = (response?.plainLyrics ?: response?.syncedLyrics)
-            ?.takeUnless { LyricsUtils.looksLikeTtml(it) }
+            rawPlainLyrics = parsed?.plain
 
             lyricsMode = if (resultLines.isNotEmpty()) {
                 LyricsMode.SYNCED
@@ -3382,7 +3808,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 LyricsMode.PLAIN
             }
             isLyricsLoading = false
-            currentTrack?.let { refineLyricVoices(it) }
+            uiCurrentTrack?.let { refineLyricVoices(it) }
         }
     }
 
@@ -3411,7 +3837,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun startManualLyricsSearch(query: String, provider: String, onSettled: ((LyricsMatcher.Target) -> Unit)?) {
         manualSearchProvider = provider
         if (query.isBlank()) return
-        val track = currentTrack ?: return
+        val track = uiCurrentTrack ?: return
         manualLyricSearchJob?.cancel()
         val generation = ++manualSearchGeneration
         unifiedLyricSearchResults.clear()
@@ -3427,7 +3853,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             title = track.title.orEmpty(),
             artist = effectiveArtist.trim(),
             album = track.publisherMetadata?.albumTitle,
-            durationMs = track.actualDurationMs,
+            durationMs = maxOf(track.actualDurationMs, uiDuration),
         )
         val (parsedArtist, parsedTitle) = parseArtistAndTitle(track.title ?: "", effectiveArtist)
         val target = LyricsMatcher.Target(
@@ -3482,7 +3908,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         viewModelScope.launch {
             lyricsJob?.join()
             delay(600L)
-            if (currentTrack?.id != track.id) return@launch
+            if (uiCurrentTrack?.id != track.id) return@launch
             if (lyricSearchTrackId == track.id &&
                 (isManualSearchLoading || unifiedLyricSearchResults.isNotEmpty())) return@launch
             startManualLyricsSearch(query, ManualLyricsSearch.ALL) { target -> upgradeToSyncedLyrics(track, target) }
@@ -3493,7 +3919,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * Sources that finish during the background search can improve the automatic selection's timing.
      */
     internal fun upgradeToSyncedLyrics(track: Track, target: LyricsMatcher.Target) {
-        if (currentTrack?.id != track.id || hasManualLyricsSelection || hasSelectedResultWithoutLyrics ||
+        if (uiCurrentTrack?.id != track.id || hasManualLyricsSelection || hasSelectedResultWithoutLyrics ||
             isLyricsLoading) return
         val currentTier = LyricsMatcher.syncTier(lyricsLines, rawPlainLyrics)
         val best = unifiedLyricSearchResults.firstOrNull {
@@ -3504,14 +3930,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun selectLyricResult(result: LrcLibResponse) {
-        viewModelScope.launch(Dispatchers.IO) { processLyricsResponse(result, duration) }
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch(Dispatchers.IO) { processLyricsResponse(result, uiDuration) }
     }
 
     fun selectUnifiedLyricResult(result: UnifiedLyricResult, isManualPick: Boolean = true) {
-        val track = currentTrack ?: return
+        val track = uiCurrentTrack ?: return
         lyricsJob?.cancel()
         if (isManualPick) hasManualLyricsSelection = true
-        val trackDuration = track.actualDurationMs
+        val trackDuration = maxOf(track.actualDurationMs, uiDuration)
         val variant = currentLyricsVariant()
         isLyricsLoading = true
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {
@@ -3519,20 +3946,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             var finalPlain: String? = null
 
             if (!result.noLyrics && result.rawContent != null) {
-                finalLines = LyricsUtils.parseLyricsContent(result.rawContent, trackDuration)
-                if (finalLines.isEmpty() && !LyricsUtils.looksLikeTtml(result.rawContent)) {
-                    finalPlain = result.rawContent
+                if (PreferredLyricsProvider.fromName(result.provider) == PreferredLyricsProvider.LRCLIB) {
+                    val parsed = parseLrcLibLyrics(result.rawContent, null, result.plainContent, trackDuration)
+                    finalLines = parsed.lines
+                    finalPlain = parsed.plain
+                } else {
+                    finalLines = LyricsUtils.parseLyricsContent(result.rawContent, trackDuration)
+                    if (finalLines.isEmpty() && !LyricsUtils.looksLikeTtml(result.rawContent)) {
+                        finalPlain = result.rawContent
+                    }
                 }
             } else if (!result.noLyrics) {
                 when (result.provider.uppercase()) {
                     "LRCLIB" -> {
                         try {
-                            val lrcData = LrcLibClient.api.getLyricsById(result.id.toLong())
-                            val lyricsText = lrcData.syncedLyrics ?: lrcData.plainLyrics
-                            if (!lyricsText.isNullOrEmpty()) {
-                                finalLines = LyricsUtils.parseLyricsContent(lyricsText, trackDuration)
-                            }
-                            finalPlain = lrcData.plainLyrics
+                            val parsed = LrcLibClient.api.getLyricsById(result.id.toLong()).parseLyrics(trackDuration)
+                            finalLines = parsed.lines
+                            finalPlain = parsed.plain
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }
@@ -3545,7 +3975,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
                     "MUSIXMATCH" -> {
                         val targetLang =
-                            if (playerPrefs.getLyricsTranslationEnabled()) playerPrefs.getLyricsTranslationLang() else null
+                            if (anyTranslationEnabled) playerPrefs.getLyricsTranslationLang() else null
                         val trackId = result.id.toLongOrNull()
                         if (trackId != null) {
                             val data = MusixmatchClient.getLyricsData(
@@ -3588,7 +4018,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 noLyrics = finalLines.isEmpty() && finalPlain.isNullOrBlank(),
             )
             val applied = withContext(Dispatchers.Main) {
-                if (currentTrack?.id != track.id) return@withContext false
+                if (uiCurrentTrack?.id != track.id) return@withContext false
                 if (!isManualPick && (payload.isEmpty ||
                         LyricsMatcher.syncTier(payload.lines, payload.plain) <=
                             LyricsMatcher.syncTier(lyricsLines, rawPlainLyrics))
@@ -4735,9 +5165,8 @@ query CommentsWithReactions(
     ) {
         if (!applyingConnectCommand && autoPlay && ConnectManager.selectedDevice.value != null && tracks.isNotEmpty()) {
             val index = startIndex.coerceIn(0, tracks.lastIndex)
-            val start = if (tracks.size > 500) (index - 250).coerceIn(0, tracks.size - 500) else 0
-            val state = PlaybackSnapshot(SyncLog.deviceId, System.currentTimeMillis(), tracks.drop(start).take(500),
-                index - start, startAtPositionMs ?: pendingSeekPosition ?: 0L, true, false, uiRepeatMode.name)
+            val state = PlaybackSnapshot(SyncLog.deviceId, System.currentTimeMillis(), tracks,
+                index, startAtPositionMs ?: pendingSeekPosition ?: 0L, true, false, uiRepeatMode.name)
             ConnectManager.command(ConnectManager.selectedDevice.value!!, "transfer", state = state)
             pendingSeekPosition = null
             return
@@ -5022,6 +5451,7 @@ query CommentsWithReactions(
         var reusedPreload = false
         if (!isCrossfade) {
             MusicManager.cancelCrossfade()
+            cancelTrackTransition()
             if (startAtPositionMs == null && !isTrailerActive) reusedPreload = skipToPreloaded(trackToPlay, autoPlay)
             if (!reusedPreload) try {
                 MusicManager.player.pause()
@@ -5052,7 +5482,7 @@ query CommentsWithReactions(
 
         currentTrack = trackToPlay; MusicManager.currentTrack = trackToPlay
         currentStreamSource = trackToPlay.source
-        updatePlayerColors(trackToPlay)
+        cachePlayerArtwork(trackToPlay)
         djFlowController.onTrackChanged(trackToPlay)
         feedHapticBeatGrid(trackToPlay)
         djFlowController.onQueueUpdated(_queue.toList(), currentQueueIndex)
@@ -5128,7 +5558,7 @@ query CommentsWithReactions(
                 } catch (_: Exception) {}
             }
             if (finalTrack.fullResArtwork != trackToPlay.fullResArtwork) {
-                updatePlayerColors(finalTrack)
+                cachePlayerArtwork(finalTrack)
             }
             isLiked = LikeRepository.isTrackLiked(finalTrack.id)
             loadLyrics(finalTrack)
@@ -5156,7 +5586,9 @@ query CommentsWithReactions(
                 track = finalTrack,
                 context = currentContext,
                 isManual = true,
-                startPositionMs = startPos
+                startPositionMs = startPos,
+                positionInContext = if (shuffleEnabled) null else index,
+                isPreview = isTrailerActive
             )
 
             if (reusedPreload) {
@@ -5185,7 +5617,10 @@ query CommentsWithReactions(
         val next = player.currentMediaItemIndex + 1
         if (player.playbackState == Player.STATE_IDLE || next >= player.mediaItemCount) return false
         val item = player.getMediaItemAt(next)
-        if (item.mediaId != track.id.toString() || item.localConfiguration?.tag !== PlaybackSetup.Prepared) return false
+        // A soundtune:// URI is a placeholder that still has to be resolved. The tag cannot tell:
+        // it carries the SoundCloud rendition on the streams that have one.
+        val uri = item.localConfiguration?.uri ?: return false
+        if (item.mediaId != track.id.toString() || uri.scheme == "soundtune") return false
 
         // Cleared first: the notification reads the events below, and shows buffering while it is set.
         MusicManager.isLoadingTrack = false
@@ -5303,12 +5738,12 @@ query CommentsWithReactions(
         com.alananasss.kittytune.audio.haptics.HapticUtil.performUIHaptic(context)
         val now = android.os.SystemClock.elapsedRealtime()
         val dj = djFlowController.flowState.value
+        val mixPending = isMixPendingOrPlaying()
         val action = SkipDecision.decide(
             sinceLastPressMs = now - lastSkipRequestAt,
-            djActive = dj.isActive,
+            djActive = dj.isActive && player.isPlaying,
             hasNextMatch = dj.nextTrackMatch != null,
-            transitionRunning = MusicManager.isCrossfadingOut ||
-                dj.transitionPhase != TransitionPhase.IDLE,
+            transitionRunning = mixPending,
         )
         if (action == SkipAction.IGNORE) return
         lastSkipRequestAt = now
@@ -5321,14 +5756,23 @@ query CommentsWithReactions(
             SkipAction.HARD_SKIP -> {
                 android.util.Log.d("PlayerViewModel", "Skip -> hard cut")
                 // Stop the engine finishing a fade into a track the listener just skipped past.
-                djFlowController.cancelTransition()
-                // A transition saved for exactly this pair must survive the skip: the cancel
-                // clears the automix plan, so stage the saved shape for the incoming crossfade.
-                stagePairTransitionStyle(currentTrack, _queue.getOrNull(currentQueueIndex + 1))
-                playNext(manual = true, isCrossfade = playerPrefs.getCrossfadeEnabled())
+                // A transition saved for exactly this pair must survive the skip: stage before cancelling.
+                if (!mixPending) stagePairTransitionStyle(currentTrack, _queue.getOrNull(currentQueueIndex + 1))
+                playNext(manual = true, isCrossfade = playerPrefs.getCrossfadeEnabled() && !mixPending)
             }
             SkipAction.IGNORE -> {}
         }
+    }
+
+    private fun isMixPendingOrPlaying() = MusicManager.isCrossfadingOut || mixBeatsLeft.value != null ||
+        djFlowController.flowState.value.transitionPhase != TransitionPhase.IDLE
+
+    private fun cancelTrackTransition() {
+        djCustomStartPositionMs = null
+        djCustomCrossfadeDurationMs = null
+        djCustomTempoRatio = null
+        djCustomPhaseOffsetMs = null
+        djFlowController.cancelTransition(clearPlanning = true)
     }
 
     fun playNext(
@@ -5338,13 +5782,9 @@ query CommentsWithReactions(
     ) {
         if (manual && routeRemote("next")) return
         if (isAutoplayRadioLoading) return
-        if (manual && MusicManager.isCrossfadingOut) {
-            // Every manual advance tears down a blend that is still in flight — the same
-            // decision SkipDecision makes for the next button. Starting a second fade loop on
-            // top of a live one used to zipper the decks' volumes every step and reset the
-            // duck shelves mid-blend (the "hissing, interrupted" transition).
-            djFlowController.cancelTransition()
-        }
+        SoundCloudTelemetryTracker.setNextTrigger(manual)
+        val interruptedMix = manual && isMixPendingOrPlaying()
+        val blend = isCrossfade && !interruptedMix
         if (manual && !applyingTogether && com.alananasss.kittytune.data.together.Together.active.value != null) {
             com.alananasss.kittytune.data.together.Together.control(
                 com.alananasss.kittytune.data.together.TogetherMessage.CONTROL_NEXT, currentPosition
@@ -5387,11 +5827,12 @@ query CommentsWithReactions(
         }
 
         if (nextIndex < _queue.size) {
-            playTrackAtIndex(nextIndex, addToHistory = true, isCrossfade = isCrossfade, autoPlay = true)
+            playTrackAtIndex(nextIndex, addToHistory = true, isCrossfade = blend, autoPlay = true)
         } else {
             if (repeatMode == RepeatMode.ALL) {
-                playTrackAtIndex(0, addToHistory = true, isCrossfade = isCrossfade, autoPlay = true)
+                playTrackAtIndex(0, addToHistory = true, isCrossfade = blend, autoPlay = true)
             } else {
+                if (interruptedMix) cancelTrackTransition()
                 val autoPlayEnabled = playerPrefs.getAutoplayEnabled()
                 val radioKind = RadioEligibility.radioKind(currentTrack)
                 val isYoutube = radioKind == RadioEligibility.Kind.YOUTUBE
@@ -5411,7 +5852,7 @@ query CommentsWithReactions(
                             playTrackAtIndex(
                                 newNextIndex,
                                 addToHistory = true,
-                                isCrossfade = isCrossfade,
+                                isCrossfade = blend,
                                 autoPlay = true
                             )
                         } else {
@@ -5742,11 +6183,12 @@ query CommentsWithReactions(
         }
 
         pendingSeekPosition = null
+        val blend = isCrossfade && !(manual && isMixPendingOrPlaying())
         val prevIndex = currentQueueIndex - 1
         if (prevIndex >= 0) {
-            playTrackAtIndex(prevIndex, addToHistory = true, isCrossfade = isCrossfade, autoPlay = true)
+            playTrackAtIndex(prevIndex, addToHistory = true, isCrossfade = blend, autoPlay = true)
         } else {
-            playTrackAtIndex(0, addToHistory = true, isCrossfade = isCrossfade, autoPlay = true)
+            playTrackAtIndex(0, addToHistory = true, isCrossfade = blend, autoPlay = true)
         }
     }
 
@@ -5766,6 +6208,7 @@ query CommentsWithReactions(
         // (issue #66). Only the first track of the queue, with nothing before it, starts over.
         val prev = currentQueueIndex - 1
         if (prev < 0) {
+            cancelTrackTransition()
             flushListenSession("MANUAL_REPLAY")
             beginListenSession(currentTrack)
             seekTo(0L)
@@ -5978,23 +6421,35 @@ query CommentsWithReactions(
         val index = menuContextQueueIndex
         if (index == null) {
             insertNext(listOf(track))
-        } else if (ConnectManager.selectedDevice.value == null) {
-            // Keep targeting the selected occurrence if the queue changed while the menu was open.
-            val selected = if (_queue.getOrNull(index) === track) index else _queue.indexOfFirst { it === track }
-            if (selected > currentQueueIndex) {
-                moveQueueItem(selected, currentQueueIndex + 1)
-            } else if (selected in 0 until currentQueueIndex) {
-                // Replaying history keeps the original occurrence in place.
-                insertNext(listOf(track))
-            }
+        } else {
+            val queue = uiQueueState
+            val selected = if (queue.getOrNull(index) === track) index else queue.indexOfFirst { it === track }
+            if (selected >= 0) playQueueItemNext(selected)
         }
         showMenuSheet = false
+    }
+
+    private fun playQueueItemNext(index: Int) {
+        if (routeRemote("queue_next", index.toLong())) return
+        when (val action = queueNextAction(_queue.size, currentQueueIndex, index)) {
+            is QueueNextAction.Move -> moveQueueItem(action.from, action.to)
+            is QueueNextAction.Replay -> insertNext(listOf(_queue[action.index]))
+            QueueNextAction.None -> Unit
+        }
     }
 
     fun insertNext(tracks: List<Track>) {
         val cleanTracks = BlockManager.filterBlocked(tracks)
         if (cleanTracks.isEmpty()) return
-        val insertIndex = currentQueueIndex + 1
+        val portable = cleanTracks
+        if (routeRemote("insert_next", state = PlaybackSnapshot(
+                SyncLog.deviceId, System.currentTimeMillis(), portable, 0, 0L, false, false, "NONE"
+            ))) return
+        insertNextLocally(cleanTracks)
+    }
+
+    private fun insertNextLocally(cleanTracks: List<Track>) {
+        val insertIndex = (currentQueueIndex + 1).coerceIn(0, _queue.size)
 
         val uniqueTracks = cleanTracks.map { it.copy() }
 
@@ -6377,7 +6832,7 @@ query CommentsWithReactions(
             return ClipWindow.forTrailer(duration, TRAILER_SNIPPET_MS, TRAILER_START)
         }
 
-    val uiClipWindow: ClipWindow? get() = clipWindow
+    val uiClipWindow: ClipWindow? get() = if (isRemotePlayback) null else clipWindow
 
     /** How long [track] is shown to be: its window in a trailer, null when it is shown at its own length. */
     fun clipLengthOf(track: Track): Long? {
@@ -6388,9 +6843,9 @@ query CommentsWithReactions(
 
     /** How far through what is shown as the song a moment is, 0 to 1. */
     fun progressOf(songMs: Float): Float {
-        val window = clipWindow
+        val window = uiClipWindow
         if (window != null) return ((songMs - window.startMs) / window.lengthMs).coerceIn(0f, 1f)
-        return if (duration > 0L) (songMs / duration).coerceIn(0f, 1f) else 0f
+        return if (uiDuration > 0L) (songMs / uiDuration).coerceIn(0f, 1f) else 0f
     }
 
     // ─── MyWave ─────────────────────────────────────────────────────────────────────────────
@@ -7566,7 +8021,7 @@ query CommentsWithReactions(
     fun addToQueue(tracks: List<Track>) {
         if (!applyingConnectCommand && ConnectManager.selectedDevice.value != null && tracks.isNotEmpty()) {
             ConnectManager.command(ConnectManager.selectedDevice.value!!, "append", state = PlaybackSnapshot(
-                SyncLog.deviceId, System.currentTimeMillis(), tracks.take(500), 0, 0, false, false, "NONE"))
+                SyncLog.deviceId, System.currentTimeMillis(), tracks, 0, 0, false, false, "NONE"))
             return
         }
 
@@ -7610,17 +8065,34 @@ query CommentsWithReactions(
         return audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).toFloat() /
             audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
     }
+    private var connectQueueSource: List<*>? = null
+    private var connectQueueSourceSize = -1
+    private var connectQueueCopy: List<Track> = emptyList()
+    private fun connectQueueCopy(): List<Track> {
+        val raw = queueState as? List<*> ?: return emptyList()
+        if (raw !== connectQueueSource || raw.size != connectQueueSourceSize) {
+            connectQueueCopy = raw.filterIsInstance<Track>()
+            connectQueueSource = raw
+            connectQueueSourceSize = raw.size
+        }
+        return connectQueueCopy
+    }
+
     private fun connectSnapshot(): PlaybackSnapshot? {
-        val safeQueue = (queueState as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
+        // The whole queue: Connect carries any length, and cuts it itself for an older peer. The same
+        // list comes back while the queue is unchanged, so nothing downstream redoes its work.
+        val safeQueue = connectQueueCopy()
         if (safeQueue.isEmpty() || currentQueueIndex !in safeQueue.indices) return null
-        val start = if (safeQueue.size > 500) (currentQueueIndex - 250).coerceIn(0, safeQueue.size - 500) else 0
+        val track = safeQueue[currentQueueIndex]
         return PlaybackSnapshot(
-            SyncLog.deviceId, System.currentTimeMillis(), safeQueue.drop(start).take(500),
-            currentQueueIndex - start, currentPosition.coerceAtLeast(0L), isPlaying, shuffleEnabled, repeatMode.name,
+            SyncLog.deviceId, System.currentTimeMillis(), safeQueue,
+            currentQueueIndex, currentPosition.coerceAtLeast(0L), isPlaying, shuffleEnabled, repeatMode.name,
             volume = connectVolume(), isLiked = isLiked, isYourMixActive = isYourMixActive,
             speed = effectsState.speed,
             sleepTimerRemainingMs = sleepTimerRemainingMs.takeIf { isSleepTimerActive && !sleepTimerEndOfTrack },
-            sleepTimerEndOfTrack = sleepTimerEndOfTrack.takeIf { isSleepTimerActive }
+            sleepTimerEndOfTrack = sleepTimerEndOfTrack.takeIf { isSleepTimerActive },
+            durationMs = duration.takeIf { it > 0L && track.playbackKey() == currentTrack?.playbackKey() },
+            aiVerdict = aiVerdictFor(track),
         )
     }
 
@@ -7682,34 +8154,44 @@ query CommentsWithReactions(
                 }
                 ConnectManager.publish(connectSnapshot())
             }
-            "queue", "remove" -> {
+            "queue", "remove", "queue_next" -> {
                 val state = connectSnapshot() ?: error("Queue is empty")
                 require(command.value in state.queue.indices.map { it.toLong() }) { "Invalid queue item" }
-                val start = if (queueState.size > 500) (currentQueueIndex - 250).coerceIn(0, queueState.size - 500) else 0
-                val index = command.value.toInt() + start
-                if (command.action == "queue") skipToQueueItem(index) else {
-                    require(index != currentQueueIndex) { "Cannot remove the playing track" }
-                    removeTrackFromQueue(index)
+                val index = command.value.toInt()
+                when (command.action) {
+                    "queue" -> skipToQueueItem(index)
+                    "queue_next" -> playQueueItemNext(index)
+                    else -> {
+                        require(index != currentQueueIndex) { "Cannot remove the playing track" }
+                        removeTrackFromQueue(index)
+                    }
                 }
             }
             "move" -> {
                 val state = connectSnapshot() ?: error("Queue is empty")
                 require(command.value in 0L until state.queue.size.toLong() && command.value2 in 0L until state.queue.size.toLong())
-                val start = if (queueState.size > 500) (currentQueueIndex - 250).coerceIn(0, queueState.size - 500) else 0
-                moveQueueItem(command.value.toInt() + start, command.value2.toInt() + start)
+                moveQueueItem(command.value.toInt(), command.value2.toInt())
             }
-            "append" -> {
+            "append", "insert_next" -> {
                 val tracks = command.state?.queue ?: error("No tracks")
-                require(tracks.size in 1..500 && tracks.none { it.source == "local" })
-                addToQueue(tracks)
+                require(tracks.size in 1..com.alananasss.kittytune.data.sync.ConnectQueueParts.MAX_TRACKS && tracks.none { it.source == "local" })
+                if (command.action == "insert_next") {
+                    val playable = BlockManager.filterBlocked(tracks)
+                    require(playable.isNotEmpty()) { "No playable tracks" }
+                    insertNextLocally(playable)
+                } else {
+                    addToQueue(tracks)
+                }
             }
             "transfer" -> {
                 ConnectManager.selectDevice(null)
                 val remote = requireNotNull(command.state) { "No playback state" }
-                require(remote.queue.size in 1..500 && remote.currentIndex in remote.queue.indices) { "Invalid queue" }
+                require(remote.queue.size in 1..com.alananasss.kittytune.data.sync.ConnectQueueParts.MAX_TRACKS && remote.currentIndex in remote.queue.indices) { "Invalid queue" }
                 require(remote.positionMs >= 0 && remote.repeatMode in listOf("NONE", "ALL", "ONE")) { "Invalid playback state" }
                 val track = remote.queue[remote.currentIndex]
                 require(track.source != "local") { "Local files are unavailable on another device" }
+                require(!BlockManager.isBlocked(track)) { "Track is blocked" }
+                rememberAiVerdict(track, remote.aiVerdict)
                 val portable = remote.queue.filter { it.source != "local" }
                 val index = filteredQueueIndex(remote.queue, remote.currentIndex) { it.source != "local" }
                 require(index >= 0)
@@ -7738,8 +8220,8 @@ query CommentsWithReactions(
 
     private fun saveStateAsync(saveQueue: Boolean = false, savePositionOnly: Boolean = false) {
         if (isRestoringSession) return
-        runCatching { ConnectManager.publish(connectSnapshot()) }
-        if (syncPlaybackReady) {
+        try { ConnectManager.publish(connectSnapshot()) } catch (_: Throwable) {}
+        if (syncPlaybackReady && ConnectManager.selectedDevice.value == null) {
             val q = (queueState as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
             val currentId = currentTrack?.id
             val index = resolveQueueIndex(q, currentId, currentQueueIndex)
@@ -7754,9 +8236,11 @@ query CommentsWithReactions(
                 val timerMs = sleepTimerRemainingMs.takeIf { isSleepTimerActive && !sleepTimerEndOfTrack }
                 val timerEnd = sleepTimerEndOfTrack.takeIf { isSleepTimerActive }
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        SyncPlayback.publish(q, index, position, playing, shuffle, repeat, liked, mix, spd, timerMs, timerEnd)
-                    }
+                    try {
+                        if (ConnectManager.selectedDevice.value == null) {
+                            SyncPlayback.publish(q, index, position, playing, shuffle, repeat, liked, mix, spd, timerMs, timerEnd)
+                        }
+                    } catch (_: Throwable) {}
                 }
             }
         }
@@ -7766,7 +8250,7 @@ query CommentsWithReactions(
         val s = shuffleEnabled
         val r = repeatMode
         if (savePositionOnly) {
-            viewModelScope.launch(Dispatchers.IO) { runCatching { playerPrefs.savePosition(p) } }
+            viewModelScope.launch(Dispatchers.IO) { try { playerPrefs.savePosition(p) } catch (_: Throwable) {} }
             return
         }
         // All non-position saves are coalesced through the same 500ms debounced job:
@@ -7785,9 +8269,9 @@ query CommentsWithReactions(
             val freshIndex = currentQueueIndex
             val qSnapshot = (_queue.toList() as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
             withContext(Dispatchers.IO) {
-                runCatching {
+                try {
                     playerPrefs.savePlaybackState(freshT, freshP, qSnapshot, freshC, freshS, freshR, freshIndex)
-                }
+                } catch (_: Throwable) {}
             }
         }
     }
@@ -8256,14 +8740,19 @@ query CommentsWithReactions(
 
     /** An active local play always takes precedence over a remote restore. */
     private suspend fun restoreSyncedPlayback() {
-        runCatching { SyncScheduler.syncAll("playback restore") }
+        try { SyncScheduler.syncAll("playback restore") } catch (_: Throwable) {}
+        // The links come back a moment after the app does. Restoring before then would adopt a stale register
+        // as a new session while the other device is still playing.
+        if (!isPlaying && !SyncPeers.isEmpty() && !ConnectManager.hasLivePeer()) {
+            withTimeoutOrNull(4_000L) { ConnectManager.peers.first { states -> states.values.any { it.connected } } }
+        }
         withContext(Dispatchers.Main) {
             val wasReady = syncPlaybackReady
             var appliedRemote = false
             val remote = SyncPlayback.current()?.takeIf {
                 it.deviceId != SyncLog.deviceId && it.updatedAtMs > lastAppliedRemotePlaybackAtMs
             }
-            if (!isPlaying && remote != null) {
+            if (!isPlaying && remote != null && ConnectManager.selectedDevice.value == null && !ConnectManager.hasLivePeer()) {
                 val safeQueue = (remote.queue as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
                 val track = safeQueue.getOrNull(remote.currentIndex)
                 if (track != null && track.source != "local" && !BlockManager.isBlocked(track)) {
@@ -8335,7 +8824,8 @@ query CommentsWithReactions(
             }
             // ON_RESUME already calls this method. Fetch after the local queue refresh so it
             // cannot overwrite a newer queue received from the other device.
-            if (syncPlaybackReady && SyncPlayback.enabled) restoreSyncedPlayback()
+            if (syncPlaybackReady && SyncPlayback.enabled && ConnectManager.selectedDevice.value == null &&
+                !ConnectManager.hasLivePeer()) restoreSyncedPlayback()
         }
     }
 
@@ -8374,45 +8864,15 @@ query CommentsWithReactions(
         }
     }
 
-    private fun updatePlayerColors(track: Track) {
+    private fun cachePlayerArtwork(track: Track) {
+        val url = track.fullResArtwork
+        if (url.isBlank() || url.contains("picsum.photos")) return
         viewModelScope.launch(Dispatchers.IO) {
-            val bitmap = loadBitmap(track.fullResArtwork)
-            if (bitmap != null) {
-                try {
-                    com.alananasss.kittytune.utils.PlayerArtworkCache.store(context, track.id, bitmap)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
-                val mesh = com.alananasss.kittytune.ui.theme.ArtworkPalette.meshPalette(bitmap)
-                withContext(Dispatchers.Main) {
-                    com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = mesh
-                }
-
-                Palette.from(bitmap).generate { palette ->
-                    val nightModeFlags = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-                    val isDarkMode = nightModeFlags == Configuration.UI_MODE_NIGHT_YES
-
-                    val bestColor = if (isDarkMode) {
-                        palette?.lightVibrantSwatch?.rgb
-                            ?: palette?.lightMutedSwatch?.rgb
-                            ?: palette?.vibrantSwatch?.rgb
-                            ?: run {
-                                val dom = palette?.dominantSwatch?.rgb ?: 0xFF1E1E1E.toInt()
-                                if (isColorDark(dom)) 0xFF424242.toInt() else dom
-                            }
-                    } else {
-                        palette?.darkVibrantSwatch?.rgb
-                            ?: palette?.vibrantSwatch?.rgb
-                            ?: palette?.dominantSwatch?.rgb
-                            ?: 0xFF1E1E1E.toInt()
-                    }
-
-                    backgroundColor = Color(bestColor)
-                }
-            } else {
-                backgroundColor = Color(0xFF1E1E1E)
-            }
+            val cache = com.alananasss.kittytune.utils.PlayerArtworkCache
+            if (cache.pathOrNull(context, track.id) != null) return@launch
+            val bitmap = loadBitmap(url) ?: return@launch
+            runCatching { cache.store(context, track.id, bitmap) }
+                .onFailure { Log.w("PlayerViewModel", "Unable to cache artwork for the widget", it) }
         }
     }
 
@@ -8484,11 +8944,13 @@ query CommentsWithReactions(
                 }
 
                 var resolvedMimeType: String? = null
+                var soundCloudPreset: String? = null
                 var isDrmStream = false
                 if (resolvedUrl == null) {
                     val resolved = StreamResolver.resolveStreamWithDrm(context, hydratedNext)
                     resolvedUrl = resolved?.url
                     resolvedMimeType = resolved?.mimeType
+                    soundCloudPreset = resolved?.soundCloudPreset
                     if (resolved?.isDrmProtected == true && resolved.licenseAuthToken != null) {
                         isDrmStream = true
                         MusicManager.putDrmToken(hydratedNext.id, resolved.licenseAuthToken)
@@ -8500,7 +8962,11 @@ query CommentsWithReactions(
                 }
 
                 if (resolvedUrl != null) {
-                    val mediaItem = buildMediaItem(hydratedNext, null, resolvedUrl, offlineKeySetId, resolvedMimeType, isDrmProtected = isDrmStream)
+                    com.alananasss.kittytune.ui.theme.CoverSeed.prefetch(context, hydratedNext.fullResArtwork)
+                    val mediaItem = buildMediaItem(
+                        hydratedNext, null, resolvedUrl, offlineKeySetId, resolvedMimeType,
+                        isDrmProtected = isDrmStream, soundCloudPreset = soundCloudPreset,
+                    )
                     withContext(Dispatchers.Main) {
                         MusicManager.prebufferTransition(mediaItem, hydratedNext, plan)
                         updateArtworkLater(mediaItem, hydratedNext.fullResArtwork, prebuffer = true)
@@ -8687,7 +9153,10 @@ query CommentsWithReactions(
             }
 
             val isDrm = (resolvedStream?.isDrmProtected == true) || (offlineKeySetId != null)
-            val newMediaItem = buildMediaItem(trackToPlay, null, resolvedUrl, offlineKeySetId, resolvedMimeType, isDrmProtected = isDrm)
+            val newMediaItem = buildMediaItem(
+                trackToPlay, null, resolvedUrl, offlineKeySetId, resolvedMimeType,
+                isDrmProtected = isDrm, soundCloudPreset = resolvedStream?.soundCloudPreset,
+            )
 
             withContext(Dispatchers.Main) {
                 if (currentQueueIndex != index || currentTrack?.playbackKey() != selectedKey) return@withContext
@@ -8922,11 +9391,13 @@ query CommentsWithReactions(
                 }
 
                 var resolvedMimeType: String? = null
+                var soundCloudPreset: String? = null
                 var isDrmStream = false
                 if (resolvedUrl == null) {
                     val resolved = StreamResolver.resolveStreamWithDrm(context, nextTrack)
                     resolvedUrl = resolved?.url
                     resolvedMimeType = resolved?.mimeType
+                    soundCloudPreset = resolved?.soundCloudPreset
                     if (resolved?.isDrmProtected == true && resolved.licenseAuthToken != null) {
                         isDrmStream = true
                         MusicManager.putDrmToken(nextTrack.id, resolved.licenseAuthToken)
@@ -8938,7 +9409,11 @@ query CommentsWithReactions(
                 }
 
                 if (resolvedUrl != null) {
-                    val nextMediaItem = buildMediaItem(nextTrack, null, resolvedUrl, offlineKeySetId, resolvedMimeType, isDrmProtected = isDrmStream)
+                    com.alananasss.kittytune.ui.theme.CoverSeed.prefetch(context, nextTrack.fullResArtwork)
+                    val nextMediaItem = buildMediaItem(
+                        nextTrack, null, resolvedUrl, offlineKeySetId, resolvedMimeType,
+                        isDrmProtected = isDrmStream, soundCloudPreset = soundCloudPreset,
+                    )
                     withContext(Dispatchers.Main) {
                         if (!isActive || MusicManager.isLoadingTrack) return@withContext
                         val stillNext = upcomingQueueIndex()?.let { _queue.getOrNull(it)?.id } == nextTrack.id
@@ -8974,6 +9449,7 @@ query CommentsWithReactions(
         offlineKeySetId: ByteArray? = null,
         mimeTypeOverride: String? = null,
         isDrmProtected: Boolean = false,
+        soundCloudPreset: String? = null,
     ): MediaItem {
         val uri = when {
             urlOverride == null -> "soundtune://track/${track.id}".toUri()
@@ -8991,7 +9467,8 @@ query CommentsWithReactions(
             .setArtworkUri(track.fullResArtwork.toUri())
             .setDurationMs(track.actualDurationMs)
 
-        track.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }?.let { albumTitle ->
+        (track.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }
+            ?: track.publisherMetadata?.releaseTitle?.takeIf { it.isNotBlank() })?.let { albumTitle ->
             metadataBuilder.setAlbumTitle(albumTitle)
         }
 
@@ -9000,7 +9477,7 @@ query CommentsWithReactions(
         }
 
         val builder = MediaItem.Builder()
-            .setTag(PlaybackSetup.Prepared.takeIf { urlOverride != null })
+            .setTag(SoundCloudAudioRendition.fromPreset(soundCloudPreset) ?: PlaybackSetup.Prepared.takeIf { urlOverride != null })
             .setUri(uri)
             .setMediaId(track.id.toString())
             .setMediaMetadata(metadataBuilder.build())

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Vibration
@@ -160,6 +161,17 @@ internal fun rootGroups(): List<SettingsRootGroup> = listOf(
         )
     ),
     SettingsRootGroup(
+        R.string.settings_cat_privacy,
+        listOf(
+            SettingsEntry(
+                R.string.sc_telemetry_title,
+                R.string.sc_telemetry_entry_sub,
+                Icons.Rounded.Shield,
+                "telemetry_settings"
+            )
+        )
+    ),
+    SettingsRootGroup(
         SettingsCategory.MISC.titleRes,
         SettingsSubPage.miscPages.map { it.toEntry() }
     ),
@@ -262,3 +274,22 @@ internal val SettingsSubPage.route: String
         SettingsSubPage.MISC_ABOUT -> "about"
         SettingsSubPage.MISC_DEVELOPER -> "developer_options"
     }
+
+/** The app screen that preceded a stack of settings pages, when one pop would stay in settings. */
+internal fun settingsBackDestination(routes: List<String>): String? {
+    val lastAppScreen = routes.indexOfLast { !isSettingsRoute(it) }
+    return routes.getOrNull(lastAppScreen)?.takeIf { routes.lastIndex - lastAppScreen > 1 }
+}
+
+private fun isSettingsRoute(route: String?): Boolean = route != null && route in settingsRoutes
+
+private val settingsRoutes by lazy {
+    rootGroups().flatMap { group -> group.rows.map { it.route } }.toSet() +
+        SettingsCategory.entries.flatMap { category -> category.entriesFor().map { it.route } } +
+        setOf(
+            "settings", "settings_search", "app_icon_settings", "color_palette",
+            "tablet_interface_settings", "fab_settings", "credits", "licenses",
+            "drm_explanation", "discord_settings", "provider_order_settings", "qobuz_settings",
+            "tidal_settings", "deezer_settings", "soundcloud_account_settings", "vk_account_settings",
+        )
+}

@@ -10,7 +10,9 @@ internal object ConnectHandoff {
         require(track.source != "local") { "Local files are unavailable on another device" }
         execute(target, "transfer", initial.copy(isPlaying = false), 0)
         val latest = readSource() ?: error("Source is unavailable")
-        check(latest.queue.getOrNull(latest.currentIndex)?.id == track.id) { "Track changed; choose the device again" }
+        val latestTrack = latest.currentTrack
+        check(latestTrack?.id == track.id && latestTrack.source == track.source &&
+            latest.currentIndex == initial.currentIndex) { "Track changed; choose the device again" }
         // Respect a pause made while the destination was preparing.
         execute(source, "pause", null, 0)
         val stopped = readSource() ?: latest
@@ -20,7 +22,7 @@ internal object ConnectHandoff {
         } catch (failure: Exception) {
             // Resume only after confirming that the destination is silent. A lost ACK is ambiguous.
             if (runCatching { execute(target, "pause", null, 0) }.isSuccess && latest.isPlaying) {
-                runCatching { execute(source, "play", null, 0) }
+                try { execute(source, "play", null, 0) } catch (_: Throwable) {}
             }
             throw failure
         }

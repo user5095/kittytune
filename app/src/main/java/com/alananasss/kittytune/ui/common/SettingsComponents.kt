@@ -23,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -118,7 +119,9 @@ fun SettingsItem(
     modifier: Modifier = Modifier,
     /** Sits after the switch, for anything a row needs on its right that is not a value. */
     trailingContent: (@Composable () -> Unit)? = null,
-    highlightKey: String? = null
+    highlightKey: String? = null,
+    /** False greys the row out and ignores clicks, keeping the switch showing its stored state. */
+    enabled: Boolean = true
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val haptics = rememberAppHaptics()
@@ -163,22 +166,27 @@ fun SettingsItem(
         baseColor
     }
 
-    val onToggleOrClick = {
+    val onToggleOrClick: () -> Unit = {
         haptics.perform(if (hasSwitch && onClick == null) HapticKind.UI else HapticKind.MEDIUM)
         if (hasSwitch && onSwitchChange != null && onClick == null) {
             onSwitchChange(!switchState)
-        } else {
-            onClick?.invoke()
+        } else if (onClick != null) {
+            onClick()
         }
     }
 
     Card(
         onClick = { onToggleOrClick() },
-        enabled = onClick != null || hasSwitch,
-        colors = CardDefaults.cardColors(containerColor = animatedContainerColor),
+        enabled = enabled && (onClick != null || hasSwitch),
+        colors = CardDefaults.cardColors(
+            containerColor = animatedContainerColor,
+            disabledContainerColor = animatedContainerColor,
+            disabledContentColor = MaterialTheme.colorScheme.onSurface
+        ),
         shape = shape,
         modifier = modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.38f)
             .bringIntoViewRequester(bringIntoViewRequester)
             .onGloballyPositioned { itemCoordinates = it },
         interactionSource = interactionSource
@@ -266,7 +274,8 @@ fun SettingsItem(
             if (hasSwitch && onSwitchChange != null) {
                 SettingsSwitch(
                     checked = switchState,
-                    onCheckedChange = { onSwitchChange(it) },
+                    onCheckedChange = if (enabled) { { onSwitchChange(it) } } else null,
+                    enabled = enabled,
                     interactionSource = interactionSource
                 )
             } else if (onClick != null) {

@@ -48,6 +48,13 @@ data class ConnectMessage(
     @SerializedName("ok") val ok: Boolean = false,
     @SerializedName("error") val error: String = "",
     @SerializedName("compression") val compression: String = "",
+    /** What this build understands, announced in hello/welcome; older peers send nothing. */
+    @SerializedName("features") val features: String = "",
+    /** [state]'s queue is the one sent ahead in "queue_part" messages under this version. */
+    @SerializedName("queueRef") val queueRef: String = "",
+    /** A "queue_part": its slice of the queue order, and the track bodies the peer lacks. */
+    @SerializedName("keys") val keys: List<String>? = null,
+    @SerializedName("tracks") val tracks: List<Track>? = null,
 )
 
 object ConnectWire {
@@ -57,6 +64,7 @@ object ConnectWire {
         JsonObject().apply {
             addProperty("id", track.id); addProperty("title", track.title)
             addProperty("artwork_url", track.artworkUrl); addProperty("duration", track.durationMs)
+            addProperty("full_duration", track.fullDuration)
             addProperty("source", track.source); addProperty("permalink_url", track.permalinkUrl)
             addProperty("permalink", track.permalink); addProperty("secret_token", track.secretToken)
             addProperty("user_favorite", track.isLiked); addProperty("policy", track.policy)
@@ -114,7 +122,7 @@ object ConnectWire {
         gson.fromJson(String(decoded, Charsets.UTF_8),
             ConnectMessage::class.java).also {
             require(it.version == 1 && it.sequence > 0 && it.sender.isNotBlank() && it.session.length in 16..64)
-        }
+        }.withAbsentFieldsEmpty()
     }.getOrNull()
 
     fun queueVersion(state: PlaybackSnapshot): String {
@@ -146,8 +154,9 @@ class ConnectReplayGuard {
 
 object ConnectPolicy {
     fun shouldConnect(enabled: Boolean, playbackSync: Boolean, mobile: Boolean, foreground: Boolean,
-        playing: Boolean, wearControl: Boolean = false): Boolean =
-        enabled && playbackSync && (!mobile || foreground || playing || wearControl)
+        playing: Boolean, wearControl: Boolean = false, remoteControl: Boolean = false,
+        petWidget: Boolean = false, grace: Boolean = false): Boolean =
+        enabled && playbackSync && (!mobile || foreground || playing || wearControl || remoteControl || petWidget || grace)
 }
 
 /** Explicit device choices stay selected; incoming renderer commands retain automatic following. */
@@ -161,3 +170,14 @@ class ConnectDeviceSelection {
         if (autoFollow && selectedDevice == null && !localPlaying) selectedDevice = id
     }
 }
+
+
+/**
+ * Gson leaves a field the sender did not write as null, whatever its Kotlin type says, and a peer
+ * built before [ConnectMessage.features] and [ConnectMessage.queueRef] existed writes neither:
+ * reading them as strings ended the link with a NullPointerException.
+ */
+@Suppress("USELESS_CAST", "SENSELESS_COMPARISON")
+internal fun ConnectMessage.withAbsentFieldsEmpty(): ConnectMessage =
+    if ((features as String?) != null && (queueRef as String?) != null) this
+    else copy(features = (features as String?).orEmpty(), queueRef = (queueRef as String?).orEmpty())

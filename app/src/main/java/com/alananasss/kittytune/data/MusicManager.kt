@@ -105,6 +105,8 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+internal data class CrossfadePlayback(val id: Long, val incomingTrack: PlaybackTrackKey?, val progress: Float = 0f)
+
 object MusicManager {
 
     private var appContext: Context? = null
@@ -155,10 +157,12 @@ object MusicManager {
     var pendingPairPlan: com.alananasss.kittytune.audio.automix.TransitionPlan? = null
 
     private var transitionSeq = 0L
-    private var liveTransitions = 0
-    private val activeTransitionIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private var crossfadeJob: Job? = null
+    private val crossfadeLimiters = mutableSetOf<SafetyLimiterProcessor>()
+    private val _crossfadePlayback = MutableStateFlow<CrossfadePlayback?>(null)
+    internal val crossfadePlayback = _crossfadePlayback.asStateFlow()
 
-    fun isTransitionRunning(): Boolean = liveTransitions > 0
+    fun isTransitionRunning(): Boolean = _crossfadePlayback.value != null
 
     private var activeCrossfadeIncoming: ExoPlayer? = null
     private var activeCrossfadeOutgoing: ExoPlayer? = null
@@ -172,44 +176,45 @@ object MusicManager {
         crossfadeRequestWatchdog?.cancel()
         crossfadeRequestWatchdog = null
         transitionSeq++
+        crossfadeJob?.cancel()
+        crossfadeJob = null
         val incoming = activeCrossfadeIncoming
-        val outgoing = activeCrossfadeOutgoing ?: fadingPlayer
-        activeCrossfadeIncoming = null
-        activeCrossfadeOutgoing = null
+        val inactive = if (activePlayerIndex == 1) _player2 else _player1
+        val outgoing = activeCrossfadeOutgoing ?: inactive
+        prebuffered = null
         try {
             incoming?.volume = 1f
-            if (!bitPerfectBlocksResample) {
-                lastEffectsState?.let { st ->
-                    val pitch = if (st.isPitchEnabled) st.speed else 1f
-                    try { incoming?.playbackParameters = PlaybackParameters(st.speed, pitch) } catch (_: Exception) {}
-                }
-            }
+            incoming?.playbackParameters = requestedPlaybackParameters(PlaybackParameters.DEFAULT)
             outgoing?.volume = 0f
             outgoing?.playWhenReady = false
             outgoing?.stop()
             outgoing?.clearMediaItems()
-            if (_player2 != null) {
-                val inactive = if (activePlayerIndex == 1) _player2 else _player1
-                if (inactive != null && inactive != player) {
-                    inactive.volume = 0f
-                    inactive.playWhenReady = false
-                    inactive.stop()
-                    inactive.clearMediaItems()
-                }
-            }
         } catch (_: Exception) {}
+        clearStagedTransition()
+        clearMixPlayback()
+        updateRainPlayback()
+    }
+
+    private fun clearStagedTransition() {
+        pendingTransitionStyle = null
+        pendingTransitionPair = null
+        pendingTransitionDurationMs = null
+        pendingPairPlan = null
+    }
+
+    private fun clearMixPlayback() {
+        activeCrossfadeIncoming = null
+        activeCrossfadeOutgoing = null
         fadingPlayer = null
-        liveTransitions = 0
-        activeTransitionIds.clear()
-        isCrossfadingOut = false
         automixDuckProcessors.forEach { it.resetGain() }
         mixSweepProcessors.forEach { it.resetSweep() }
+        crossfadeLimiters.forEach { it.setEnabled(false) }
+        crossfadeLimiters.clear()
         setGlobalStemLevels(1.0f, 1.0f, 1.0f)
         com.alananasss.kittytune.audio.automix.AutomixManager.setIsAutomixing(false)
         com.alananasss.kittytune.audio.automix.AutomixManager.clearPlan()
-        com.alananasss.kittytune.audio.automix.AutomixManager.setMixProgress(0f)
-        updateRainPlayback()
-        releasePrebuffered()
+        _crossfadePlayback.value = null
+        isCrossfadingOut = false
     }
 
     fun beginCrossfadeRequest() {
@@ -218,7 +223,7 @@ object MusicManager {
         crossfadeRequestWatchdog?.cancel()
         crossfadeRequestWatchdog = scope.launch {
             delay(CROSSFADE_REQUEST_TIMEOUT_MS)
-            if (transitionSeq == seqAtRequest && liveTransitions == 0 && _isCrossfadingOut.value) {
+            if (transitionSeq == seqAtRequest && !isTransitionRunning() && _isCrossfadingOut.value) {
                 Log.w(
                     "MusicManager",
                     "Crossfade request timed out after ${CROSSFADE_REQUEST_TIMEOUT_MS}ms without a transition; clearing latch"
@@ -515,7 +520,8 @@ object MusicManager {
                 .setMediaType(androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC)
                 .setArtworkUri(if (updatedTrack.artworkUrl != null) android.net.Uri.parse(updatedTrack.artworkUrl) else null)
                 .apply {
-                    updatedTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }?.let { setAlbumTitle(it) }
+                    (updatedTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }
+                        ?: updatedTrack.publisherMetadata?.releaseTitle?.takeIf { it.isNotBlank() })?.let { setAlbumTitle(it) }
                 }
                 .build()
             try {
@@ -662,7 +668,7 @@ object MusicManager {
             var lastBitPerfect = false
             UsbAudioManager.isEffectsSuspendedByBitPerfect.collect { suspended ->
                 if (suspended && !lastBitPerfect) {
-                    if (liveTransitions > 0) {
+                    if (isTransitionRunning()) {
                         Log.i("MusicManager", "Bit-Perfect engaged mid-crossfade: cancelling the automix transition")
                         try { cancelCrossfade() } catch (_: Exception) {}
                     }
@@ -831,7 +837,7 @@ object MusicManager {
                 val finalToken = trackId?.let { getDrmToken(it) }
                 val configuration = mediaItem.localConfiguration
                 val finalKeySetId = PlaybackSetup.offlineKey(
-                    prepared = configuration?.tag === PlaybackSetup.Prepared,
+                    prepared = configuration?.tag === PlaybackSetup.Prepared || configuration?.tag is SoundCloudAudioRendition,
                     embedded = configuration?.drmConfiguration?.keySetId,
                 ) {
                     if (trackId == null) null else try {
@@ -1034,7 +1040,7 @@ object MusicManager {
     private fun reconfigureActiveSink() {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             try {
-                if (liveTransitions > 0 || isCrossfadingOut) return@post
+                if (isTransitionRunning() || isCrossfadingOut) return@post
                 val p = player
                 if (p.mediaItemCount == 0 || p.playbackState == Player.STATE_IDLE) return@post
                 val pos = p.currentPosition
@@ -1050,22 +1056,24 @@ object MusicManager {
         }
     }
 
+    private fun publishPlaybackFormat(player: Player) {
+        val mediaItem = player.currentMediaItem
+        val rendition = mediaItem?.localConfiguration?.tag as? SoundCloudAudioRendition
+        val format = player.currentTracks.selectedAudioFormat(rendition)
+        currentAudioFormatFlow.value = format
+        format?.let {
+            // The same media item can be prepared again during a bit-perfect sink rebuild.
+            val trackKey = mediaItem?.mediaId?.takeIf { id -> id.isNotBlank() }
+            UsbAudioManager.onPlaybackFormatChanged(it.sampleRate, it.channelCount, it.pcmEncoding, trackKey)
+        }
+    }
+
     private fun createPlayerListener(playerIndex: Int) = object : Player.Listener {
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
             super.onTracksChanged(tracks)
             val isActivePlayer = (activePlayerIndex == 1 && playerIndex == 0) || (activePlayerIndex == 2 && playerIndex == 1)
             if (!isActivePlayer) return
-            val audioFormat = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }?.getTrackFormat(0)
-            currentAudioFormatFlow.value = audioFormat
-            audioFormat?.let {
-                // Stable per-track key: our own stop()/prepare() sink rebuild re-fires this
-                // callback for the SAME track and must not reset the reconfigure counter.
-                val trackKey = (if (playerIndex == 0) _player1 else _player2)
-                    ?.currentMediaItem?.mediaId?.takeIf { id -> id.isNotBlank() }
-                UsbAudioManager.onPlaybackFormatChanged(
-                    it.sampleRate, it.channelCount, it.pcmEncoding, trackKey
-                )
-            }
+            publishPlaybackFormat(player)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -1092,6 +1100,11 @@ object MusicManager {
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
+            if (activePlayerIndex == playerIndex + 1 &&
+                events.containsAny(Player.EVENT_TRACKS_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)
+            ) {
+                publishPlaybackFormat(player)
+            }
             if (events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED)) {
                 updateAudioFocus()
             }
@@ -1268,10 +1281,9 @@ object MusicManager {
         isCrossfadingOut = true
         crossfadeRequestWatchdog?.cancel()
         crossfadeRequestWatchdog = null
+        crossfadeJob?.cancel()
         transitionSeq++
         val myTransition = transitionSeq
-        liveTransitions++
-        activeTransitionIds.add(myTransition)
         fadingPlayer = oldPlayer
         activeCrossfadeIncoming = newPlayer
         activeCrossfadeOutgoing = oldPlayer
@@ -1300,6 +1312,7 @@ object MusicManager {
         val synchronizedStartMs = (startPositionMs + (djPhaseOffsetMs * effectiveTempoRatio).toLong()).coerceAtLeast(0L)
 
         val targetTrackKey = currentTrack?.takeIf { it.id == targetTrackId }?.playbackKey()
+        _crossfadePlayback.value = CrossfadePlayback(myTransition, targetTrackKey)
         if (pb != null && pb.player == newPlayer && targetTrackId != null && pb.trackKey == targetTrackKey) {
             isAdopted = true
             basePlaybackParams = pb.basePlaybackParams
@@ -1372,9 +1385,7 @@ object MusicManager {
             transitionStyle
                 ?: effectivePlan?.transitionStyle
                 ?: pendingTransitionStyle.takeIf { stagedHintValid }
-        pendingTransitionStyle = null
-        pendingTransitionPair = null
-        pendingPairPlan = null
+        clearStagedTransition()
 
         val presetBpm = com.alananasss.kittytune.audio.automix.AutomixManager.automixDebugInfo.value?.outBpm ?: 0f
 
@@ -1415,7 +1426,7 @@ object MusicManager {
             return kotlin.math.cos(t * (Math.PI / 2.0).toFloat())
         }
 
-        scope.launch {
+        crossfadeJob = scope.launch {
             try {
                 if (!isAdopted) {
                     var waitCount = 0
@@ -1430,19 +1441,22 @@ object MusicManager {
                 var effOutgoingGrid = outgoingGrid
                 var effIncomingGrid = incomingGrid
                 if (effectivePlan != null && (effOutgoingGrid == null || effIncomingGrid == null)) {
-                    runCatching {
-                        val ctx = appContext ?: return@runCatching
-                        val dao = com.alananasss.kittytune.data.local.AppDatabase.getDatabase(ctx).beatInfoDao()
-                        val (outB, inB) = withContext(Dispatchers.IO) {
-                            val b1 = if (effOutgoingGrid == null) dao.getBeatInfo(effectivePlan.currentId) else null
-                            val b2 = if (effIncomingGrid == null) dao.getBeatInfo(effectivePlan.nextId) else null
-                            b1 to b2
-                        }
-                        if (effOutgoingGrid == null && outB != null && outB.bpm > 0f && outB.confidence >= 0.3f) {
-                            effOutgoingGrid = com.alananasss.kittytune.audio.automix.BeatPhaseLock.Grid.of(outB.trustedAnchorMs, outB.bpm)
-                        }
-                        if (effIncomingGrid == null && inB != null && inB.bpm > 0f && inB.confidence >= 0.3f) {
-                            effIncomingGrid = com.alananasss.kittytune.audio.automix.BeatPhaseLock.Grid.of(inB.trustedAnchorMs, inB.bpm)
+                    val ctx = appContext
+                    if (ctx != null) {
+                        try {
+                            val dao = com.alananasss.kittytune.data.local.AppDatabase.getDatabase(ctx).beatInfoDao()
+                            val (outB, inB) = withContext(Dispatchers.IO) {
+                                val b1 = if (effOutgoingGrid == null) dao.getBeatInfo(effectivePlan.currentId) else null
+                                val b2 = if (effIncomingGrid == null) dao.getBeatInfo(effectivePlan.nextId) else null
+                                b1 to b2
+                            }
+                            if (effOutgoingGrid == null && outB != null && outB.bpm > 0f && outB.confidence >= 0.3f) {
+                                effOutgoingGrid = com.alananasss.kittytune.audio.automix.BeatPhaseLock.Grid.of(outB.trustedAnchorMs, outB.bpm)
+                            }
+                            if (effIncomingGrid == null && inB != null && inB.bpm > 0f && inB.confidence >= 0.3f) {
+                                effIncomingGrid = com.alananasss.kittytune.audio.automix.BeatPhaseLock.Grid.of(inB.trustedAnchorMs, inB.bpm)
+                            }
+                        } catch (_: Throwable) {
                         }
                     }
                 }
@@ -1608,7 +1622,6 @@ object MusicManager {
                         }
 
                         val progress = i.toFloat() / steps
-                        com.alananasss.kittytune.audio.automix.AutomixManager.setMixProgress(progress)
                         val fadeOut: Float
                         val fadeIn: Float
 
@@ -1720,6 +1733,7 @@ object MusicManager {
 
                         newPlayer.volume = targetVolume * fadeIn
                         oldPlayer.volume = targetVolume * fadeOut
+                        _crossfadePlayback.value = _crossfadePlayback.value?.copy(progress = progress)
 
                         if (canPhaseLock && i % DRIFT_CHECK_STEPS == 0 && i > 0) {
                             val driftMs = measurePhaseErrorMs()
@@ -1794,28 +1808,10 @@ object MusicManager {
                     }
                 } catch (_: Exception) {}
 
-                val wasActiveTransition = activeTransitionIds.remove(myTransition)
-                if (wasActiveTransition) {
-                    liveTransitions--
-                }
-                if (liveTransitions <= 0) {
-                    liveTransitions = 0
-                    fadingPlayer = null
-                    isCrossfadingOut = false
-                    outDuck?.resetGain()
-                    inDuck?.resetGain()
-                    outSweep?.resetSweep()
-                    inSweep?.resetSweep()
-                    heldLimiterJobs.forEach { it.cancel() }
-                    heldLimiters.forEach { runCatching { it.setEnabled(false) } }
-                    heldLimiters.clear()
-                    setGlobalStemLevels(1.0f, 1.0f, 1.0f)
-                    com.alananasss.kittytune.audio.automix.AutomixManager.setIsAutomixing(false)
-                    com.alananasss.kittytune.audio.automix.AutomixManager.clearPlan()
-                    com.alananasss.kittytune.audio.automix.AutomixManager.setMixProgress(0f)
-                }
-
+                heldLimiterJobs.forEach { it.cancel() }
                 if (stillOwnsTransition) {
+                    crossfadeJob = null
+                    clearMixPlayback()
                     if (bitPerfectBlocksResample) {
                         try {
                             newPlayer.playbackParameters = PlaybackParameters(1f, 1f)
@@ -1899,7 +1895,8 @@ object MusicManager {
             .setMediaType(androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC)
             .setArtworkUri(if (nextTrack.artworkUrl != null) android.net.Uri.parse(nextTrack.artworkUrl) else null)
             .apply {
-                nextTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }?.let { setAlbumTitle(it) }
+                (nextTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }
+                    ?: nextTrack.publisherMetadata?.releaseTitle?.takeIf { it.isNotBlank() })?.let { setAlbumTitle(it) }
             }
             .build()
 
@@ -1955,7 +1952,7 @@ object MusicManager {
     }
 
     fun updateRainPlayback() {
-        val action = {
+        val action: () -> Unit = {
             val isMusicPlaying = try {
                 val p1 = _player1
                 val p2 = _player2
@@ -1964,7 +1961,8 @@ object MusicManager {
             } catch (_: Exception) {
                 false
             }
-            rainPlayer?.setMusicPlaying(isMusicPlaying)
+            val rp = rainPlayer
+            if (rp != null) rp.setMusicPlaying(isMusicPlaying)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             action()
