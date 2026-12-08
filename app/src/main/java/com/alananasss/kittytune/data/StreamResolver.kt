@@ -812,8 +812,9 @@
         internal suspend fun <T : Any> raceInOrder(
             attempts: List<suspend () -> T?>,
             graceMs: Long = PROVIDER_PRIORITY_GRACE_MS,
-        ): T? = kotlinx.coroutines.coroutineScope {
-            val running = attempts.map { attempt -> async(Dispatchers.IO) { attempt() } }
+        ): T? {
+            // Not coroutineScope {}: it would wait for the losers to end (see providerRaceScope).
+            val running = attempts.map { attempt -> providerRaceScope.async { attempt() } }
             var answeredBelowAtMs: Long? = null
             try {
                 while (true) {
@@ -825,15 +826,14 @@
                         }
                         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
                         val result = runCatching { attempt.getCompleted() }.getOrNull() ?: continue
-                        if (!waitingAbove) return@coroutineScope result
+                        if (!waitingAbove) return result
                         val since = answeredBelowAtMs ?: System.currentTimeMillis().also { answeredBelowAtMs = it }
-                        if (System.currentTimeMillis() - since >= graceMs) return@coroutineScope result
+                        if (System.currentTimeMillis() - since >= graceMs) return result
                         break
                     }
-                    if (running.all { it.isCompleted }) return@coroutineScope null
+                    if (running.all { it.isCompleted }) return null
                     kotlinx.coroutines.delay(RACE_POLL_MS)
                 }
-                null
             } finally {
                 running.forEach { it.cancel() }
             }
