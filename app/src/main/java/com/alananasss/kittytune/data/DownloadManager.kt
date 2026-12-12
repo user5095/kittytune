@@ -53,12 +53,17 @@ object DownloadManager {
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.MINUTES)
             .build()
     }
 
     private val client: OkHttpClient
-        get() = com.alananasss.kittytune.data.network.ProxyManager.configureOkHttpClient(baseClient.newBuilder()).build()
+        get() = com.alananasss.kittytune.data.network.ProxyManager.configureOkHttpClient(baseClient.newBuilder())
+            .addInterceptor(
+                com.alananasss.kittytune.data.network.GooglevideoRangeInterceptor(
+                    com.alananasss.kittytune.data.network.ProxyManager.getOkHttpClient()
+                )
+            )
+            .build()
 
     private fun playlistUrn(playlistId: Long): String = "soundcloud:playlists:$playlistId"
 
@@ -1911,6 +1916,7 @@ object DownloadManager {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", com.alananasss.kittytune.utils.Config.USER_AGENT)
+            .apply { YoutubeAudioResolver.requestHeaders(url).forEach { (name, value) -> header(name, value) } }
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw Exception("HTTP Error ${response.code}")
