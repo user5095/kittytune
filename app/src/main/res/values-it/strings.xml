@@ -4970,7 +4970,7 @@
     <string name="ytm_step_history">Importazione della cronologia…</string>
     <string name="ytm_import_done">Sincronizzati %1$d brani piaciuti, %2$d playlist, %3$d artisti, %4$d voci della cronologia</string>
     <string name="ytm_import_failed">Sincronizzazione non riuscita: %1$s</string>
-    <string name="pref_pixel_theme_title">Tema Pixel (YTMusicPixelated)</string>
-    <string name="pref_pixel_theme_sub">Angoli squadrati, font pixel e colori retrò da iPod ovunque</string>
+    <string name="pref_pixel_theme_title">Tema pixel</string>
+    <string name="pref_pixel_theme_sub">Font, icone e angoli in stile pixel. I tuoi colori restano gli stessi</string>
     <string name="slot_download">Scarica</string>
 </resources>

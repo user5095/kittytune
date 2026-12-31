@@ -413,5 +413,5 @@ fun SoundTuneTheme(
     }
 }
 
-/** True while the YTMusicPixelated pixel theme is active — read by [com.alananasss.kittytune.ui.icons.Icon]. */
+/** True while the pixel theme is on. Read by [com.alananasss.kittytune.ui.icons.Icon]. */
 val LocalPixelTheme = androidx.compose.runtime.compositionLocalOf { false }
