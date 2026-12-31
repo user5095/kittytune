@@ -16,7 +16,6 @@
     import com.alananasss.kittytune.domain.Track
     import com.alananasss.kittytune.data.spotify.spotifyCatalogTrackId
     import com.alananasss.kittytune.utils.Config
-    import com.zionhuang.innertube.YouTube as InnerTubeYouTube
     import kotlinx.coroutines.CoroutineScope
     import com.alananasss.kittytune.utils.NetworkUtils
     import com.zionhuang.innertube.YouTube
@@ -31,7 +30,6 @@
     import okhttp3.OkHttpClient
     import okhttp3.RequestBody.Companion.toRequestBody
     import java.util.concurrent.ConcurrentHashMap
-    import java.util.concurrent.TimeUnit
     import org.json.JSONObject
     import org.schabi.newpipe.extractor.NewPipe
     import org.schabi.newpipe.extractor.downloader.Downloader
@@ -148,15 +146,6 @@
          * too narrow for a snippet or a teaser to slip through.
          */
         private const val DURATION_TOLERANCE_SEC = 12L
-
-        /**
-         * Total wall-clock budget [resolveViaProviders] gives its provider race before giving up
-         * and returning whatever it has. On-device logging showed Qobuz alone taking 1.68-1.78s
-         * just to answer "not found" (no account configured for this user) while Deezer next to
-         * it answered in 180-470ms - so this has to be short enough that one dead/slow provider
-         * ahead of a working one in priority order can't dominate the whole wait.
-         */
-        private const val PROVIDER_TIMEOUT_MS = 900L
 
         /**
          * Provider races are launched here instead of via a lexically-scoped `coroutineScope {}`.
@@ -487,147 +476,6 @@
                     resolved?.let { com.alananasss.kittytune.data.network.SoundCloudTelemetryTracker.onStreamSource(track.id, it.source) }
                 }
                 resolved
-            }
-        }
-
-        /**
-         * Tries one provider for a track and returns its stream, or null if it has nothing.
-         *
-         * Split out of [resolveViaProviders] so every provider's network call can be launched
-         * concurrently instead of one after another - was previously up to 5 sequential round
-         * trips (ISRC lookup, Qobuz, Tidal, Deezer, YouTube search, SoundCloud search) before a
-         * Spotify/Deezer/Tidal/Qobuz track without a paid-provider match landed anywhere, versus
-         * SoundCloud's ~2 sequential calls (issue: non-SoundCloud sources taking 3-5s to start).
-         */
-        private suspend fun resolveOneProvider(
-            provider: AudioProviderOrderItem,
-            context: Context,
-            prefs: PlayerPreferences,
-            track: Track,
-            mediaId: String,
-            title: String,
-            artist: String,
-            album: String,
-            durationMs: Long,
-            isrc: String?,
-            artists: List<String>,
-            forDownload: Boolean
-        ): ResolvedStream? {
-            return try {
-                when (provider) {
-                    AudioProviderOrderItem.QOBUZ -> {
-                        val country = prefs.getQobuzCountry()
-                        val customInstances = prefs.getQobuzCustomInstances()
-                        val quality = DataSaver.effectiveQobuzQuality(context)
-                        if (DataSaver.isActive(context)) Log.d(TAG, "Data saver: pinning Qobuz quality to MP3 320")
-                        val query = QobuzAudioProvider.Query(
-                            mediaId = mediaId,
-                            title = title,
-                            artists = artists,
-                            album = album.ifBlank { null },
-                            isrc = isrc,
-                            durationMs = durationMs,
-                            countryCode = country,
-                            qualityCode = quality,
-                            customInstances = customInstances
-                        )
-                        val resolved = QobuzAudioProvider.resolve(query)
-                        if (resolved != null && resolved.mediaUri.isNotBlank()) {
-                            Log.i(TAG, "Using Qobuz stream for '${track.title}': ${resolved.label}")
-                            ResolvedStream(resolved.mediaUri, mimeType = "audio/mp4")
-                        } else null
-                    }
-                    AudioProviderOrderItem.TIDAL -> {
-                        val quality = DataSaver.effectiveTidalQuality(context)
-                        if (DataSaver.isActive(context)) Log.d(TAG, "Data saver: pinning TIDAL quality to AAC 320")
-                        val endpoints = prefs.getTidalResolverEndpoints()
-                        val query = TidalAudioProvider.Query(
-                            mediaId = mediaId,
-                            title = title,
-                            artists = artists,
-                            album = album.ifBlank { null },
-                            isrc = isrc,
-                            durationMs = durationMs
-                        )
-                        val resolved = TidalAudioProvider.resolve(
-                            query = query,
-                            cacheDir = context.cacheDir,
-                            preferAtmos = false,
-                            preferLiveDash = true,
-                            audioQuality = quality,
-                            resolverEndpoints = endpoints
-                        )
-                        if (resolved != null && resolved.mediaUri.isNotBlank()) {
-                            Log.i(TAG, "Using Tidal stream for '${track.title}': ${resolved.label}")
-                            ResolvedStream(resolved.mediaUri, mimeType = resolved.mimeType)
-                        } else null
-                    }
-                    AudioProviderOrderItem.DEEZER -> {
-                        val resolverUrl = prefs.getDeezerResolverUrl()
-                        val quality = DataSaver.effectiveDeezerQuality(context)
-                        if (DataSaver.isActive(context)) Log.d(TAG, "Data saver: pinning Deezer quality to MP3 128")
-                        val fastMode = prefs.getDeezerFastMode()
-                        val configuredProxyUrl = prefs.getDeezerProxyUrl()
-                        val proxyMode = prefs.getDeezerProxyMode()
-                        val globalProxyEnabled = prefs.getProxyEnabled()
-                        val effectiveProxyUrl = DeezerAudioProvider.effectiveProxyUrl(
-                            configuredProxyMode = proxyMode,
-                            configuredProxyUrl = configuredProxyUrl,
-                            globalProxyEnabled = globalProxyEnabled
-                        )
-                        val cookie = prefs.getDeezerCookie()
-                        val useAccount = prefs.getDeezerUseAccount()
-                        val query = DeezerAudioProvider.Query(
-                            mediaId = mediaId,
-                            title = title,
-                            artists = artists,
-                            album = album.ifBlank { null },
-                            isrc = isrc,
-                            durationMs = durationMs,
-                            resolverUrl = resolverUrl,
-                            quality = quality,
-                            fastMode = fastMode,
-                            proxyUrl = effectiveProxyUrl,
-                            cookie = cookie,
-                            useAccount = useAccount
-                        )
-                        val resolved = DeezerAudioProvider.resolve(query)
-                        if (resolved != null && resolved.mediaUri.isNotBlank()) {
-                            Log.i(TAG, "Using Deezer stream for '${track.title}': ${resolved.label}")
-                            val mimeType = if (resolved.mediaUri.contains(".flac", ignoreCase = true) || resolved.label.contains("FLAC", ignoreCase = true)) "audio/flac" else "audio/mpeg"
-                            ResolvedStream(resolved.mediaUri, mimeType = mimeType)
-                        } else null
-                    }
-                    AudioProviderOrderItem.YOUTUBE_MUSIC -> {
-                        val ytUrl = resolveViaNewPipe(context, track)
-                        if (ytUrl != null) {
-                            Log.i(TAG, "Using YouTube stream for '${track.title}'")
-                            ResolvedStream(ytUrl)
-                        } else null
-                    }
-                    AudioProviderOrderItem.SOUNDCLOUD -> {
-                        if (track.source == "soundcloud" || track.source.isNullOrEmpty()) {
-                            resolveFromSoundCloudWithDrm(context, track, forDownload)
-                        } else if (track.source in listOf("deezer", "tidal", "qobuz")) {
-                            // Skip SoundCloud text-search fallback for provider-sourced tracks:
-                            // searching SoundCloud by title+artist frequently returns a completely
-                            // different recording — a snippet, a remix, or a "sped up" edit — that
-                            // plays as a 30-second preview of the wrong song (issue #33).
-                            Log.d(TAG, "Skipping SoundCloud text-search fallback for ${track.source} track: ${track.title}")
-                            null
-                        } else {
-                            val q = "$artist $title".trim()
-                            val scResults = RetrofitClient.create(context).searchTracks(q, limit = 5)
-                            val bestScTrack = scResults.collection.firstOrNull()
-                            if (bestScTrack != null) {
-                                resolveFromSoundCloudWithDrm(context, bestScTrack, forDownload)
-                            } else null
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Provider $provider failed for '${track.title}': ${e.message}")
-                null
             }
         }
 
