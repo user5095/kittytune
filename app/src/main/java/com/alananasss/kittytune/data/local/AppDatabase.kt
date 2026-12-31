@@ -15,17 +15,99 @@
     import androidx.sqlite.db.SupportSQLiteDatabase
     import kotlinx.coroutines.flow.Flow
 
+    data class ArtworkRefs(val localArtworkPath: String, val artworkUrl: String)
+
+    data class DownloadedPlaylistSummary(
+        val id: Long,
+        val title: String,
+        val artist: String,
+        val artworkUrl: String,
+        val localCoverPath: String?,
+        val downloadedCount: Int,
+        val firstArt: String?,
+    )
+
     @Dao
     interface DownloadDao {
         // tracks
+        // A playlist may use a non-downloaded member's artwork as its fallback.
+        @Query("""
+            SELECT P.id, P.title, P.artist, P.artworkUrl, P.localCoverPath,
+                   COUNT(*) AS downloadedCount,
+                   (SELECT COALESCE(NULLIF(A.localArtworkPath, ''), A.artworkUrl)
+                    FROM playlist_track_cross_ref C
+                    JOIN downloaded_tracks A ON A.id = C.trackId
+                    WHERE C.playlistId = P.id AND (A.localArtworkPath != '' OR A.artworkUrl != '')
+                    ORDER BY C.addedAt ASC LIMIT 1) AS firstArt
+            FROM downloaded_playlists P
+            JOIN playlist_track_cross_ref R ON R.playlistId = P.id
+            JOIN downloaded_tracks T ON T.id = R.trackId AND T.localAudioPath != ''
+            GROUP BY P.id
+            ORDER BY P.addedAt DESC
+        """)
+        suspend fun downloadedPlaylistSummaries(): List<DownloadedPlaylistSummary>
+
+        @Query("SELECT * FROM downloaded_tracks WHERE id > 0 AND artworkUrl NOT GLOB 'http*'")
+        suspend fun artworkRepairCandidates(): List<LocalTrack>
+
+        @Query("""SELECT * FROM downloaded_tracks WHERE localAudioPath != ''
+            AND localAudioPath NOT GLOB 'content://*' AND localAudioPath NOT GLOB 'exo_cache://*'
+            ORDER BY downloadedAt DESC""")
+        suspend fun fileDownloads(): List<LocalTrack>
+
+        @Query("SELECT localAudioPath FROM downloaded_tracks WHERE localAudioPath GLOB 'exo_cache://*' ORDER BY downloadedAt DESC")
+        suspend fun hlsPaths(): List<String>
+
         @Insert(onConflict = OnConflictStrategy.IGNORE)
         suspend fun insertTrack(track: LocalTrack)
 
         @Update
         suspend fun updateTrack(track: LocalTrack)
 
+        @Query("UPDATE downloaded_tracks SET artworkUrl = :artworkUrl WHERE id = :trackId")
+        suspend fun updateTrackArtwork(trackId: Long, artworkUrl: String)
+
+        @Query("""UPDATE downloaded_tracks SET artworkUrl = :url
+            WHERE id = :id AND (artworkUrl = :previous OR artworkUrl = :url) AND localArtworkPath = :artPath""")
+        suspend fun repairArtwork(id: Long, previous: String, artPath: String, url: String): Int
+
+        // The migration may have published a new path since the directory scan.
+        @Query("""UPDATE downloaded_tracks SET localAudioPath = '', localArtworkPath = ''
+            WHERE id = :id AND localAudioPath = :path AND downloadedAt = :stamp
+              AND localArtworkPath = :artPath""")
+        suspend fun clearMissingDownload(id: Long, path: String, stamp: Long, artPath: String): Int
+
+        @Query("UPDATE downloaded_tracks SET duration = :duration WHERE id = :trackId")
+        suspend fun updateTrackDuration(trackId: Long, duration: Long)
+
+        @Query("UPDATE downloaded_tracks SET lufs = :lufs, truePeak = :truePeak WHERE id = :trackId")
+        suspend fun updateTrackLoudness(trackId: Long, lufs: Float, truePeak: Float)
+
+        @Query("UPDATE downloaded_tracks SET title = :title, artist = :artist, duration = :duration, artworkUrl = :artworkUrl WHERE id = :trackId")
+        suspend fun updateTrackMetadata(trackId: Long, title: String, artist: String, duration: Long, artworkUrl: String)
+
         @Query("SELECT * FROM downloaded_tracks WHERE id = :trackId")
         suspend fun getTrack(trackId: Long): LocalTrack?
+
+        @Query("UPDATE downloaded_tracks SET localAudioPath = :destination WHERE id = :trackId AND localAudioPath = :original")
+        suspend fun moveDownloadedAudioPath(trackId: Long, original: String, destination: String): Int
+
+        @Query("SELECT * FROM downloaded_tracks WHERE id IN (:ids)")
+        suspend fun playlistTracksById(ids: List<Long>): List<LocalTrack>
+
+        @Query("""SELECT R.trackId FROM playlist_track_cross_ref R
+            INNER JOIN downloaded_tracks T ON R.trackId = T.id WHERE R.playlistId = :playlistId""")
+        suspend fun memberIds(playlistId: Long): List<Long>
+
+        @Query("""SELECT COUNT(*) FROM playlist_track_cross_ref R
+            INNER JOIN downloaded_tracks T ON R.trackId = T.id WHERE R.playlistId = :playlistId""")
+        suspend fun memberCount(playlistId: Long): Int
+
+        @Insert(onConflict = OnConflictStrategy.IGNORE)
+        suspend fun insertMissingTracks(tracks: List<LocalTrack>)
+
+        @Insert(onConflict = OnConflictStrategy.IGNORE)
+        suspend fun insertMissingRefs(refs: List<PlaylistTrackCrossRef>)
 
         @Query("DELETE FROM downloaded_tracks WHERE id = :trackId")
         suspend fun deleteTrack(trackId: Long)
@@ -43,6 +125,13 @@
 
         @Query("SELECT * FROM downloaded_tracks WHERE localAudioPath != '' ORDER BY downloadedAt DESC")
         fun getAllTracks(): Flow<List<LocalTrack>>
+        @Query("SELECT localArtworkPath, artworkUrl FROM downloaded_tracks")
+        suspend fun artworkRefs(): List<ArtworkRefs>
+
+        @Query("""SELECT R.* FROM playlist_track_cross_ref R
+            INNER JOIN downloaded_tracks T ON R.trackId = T.id WHERE T.localAudioPath != ''""")
+        fun downloadedMemberships(): Flow<List<PlaylistTrackCrossRef>>
+
 
         // ID membership only: same predicate as getAllTracks, with no full-row hydration/sort.
         @Query("SELECT id FROM downloaded_tracks WHERE localAudioPath != ''")
@@ -57,9 +146,21 @@
         @Query("SELECT * FROM downloaded_tracks")
         suspend fun getAllStoredTracksList(): List<LocalTrack>
 
+        @Query("UPDATE downloaded_tracks SET title = :title, artist = :artist, duration = :duration, artworkUrl = :artwork, localArtworkPath = :localArtwork, lufs = NULL, truePeak = NULL WHERE id = :id AND localAudioPath = :path")
+        suspend fun refreshImportedMetadata(id: Long, path: String, title: String, artist: String, duration: Long, artwork: String, localArtwork: String)
+
         // playlists
         @Insert(onConflict = OnConflictStrategy.REPLACE)
         suspend fun insertPlaylist(playlist: LocalPlaylist)
+
+        @Insert(onConflict = OnConflictStrategy.IGNORE)
+        suspend fun insertSyncedPlaylistIfMissing(playlist: LocalPlaylist)
+
+        @Insert(onConflict = OnConflictStrategy.IGNORE)
+        suspend fun cacheOnlinePlaylist(playlist: LocalPlaylist)
+
+        @Query("UPDATE downloaded_playlists SET isUserCreated = 1 WHERE id = :id AND isUserCreated = 0")
+        suspend fun markPlaylistCreated(id: Long)
 
         @Update
         suspend fun updatePlaylist(playlist: LocalPlaylist)
@@ -70,6 +171,9 @@
         @Update
         suspend fun updatePlaylistTrackRef(ref: PlaylistTrackCrossRef)
 
+        @Query("SELECT playlistId FROM playlist_track_cross_ref WHERE trackId = :trackId")
+        suspend fun playlistsWithTrack(trackId: Long): List<Long>
+
         @Query("SELECT * FROM playlist_track_cross_ref WHERE playlistId = :playlistId AND trackId = :trackId")
         suspend fun getRef(playlistId: Long, trackId: Long): PlaylistTrackCrossRef?
 
@@ -79,6 +183,13 @@
         @Query("DELETE FROM playlist_track_cross_ref WHERE playlistId = :playlistId")
         suspend fun deletePlaylistRefs(playlistId: Long)
 
+        /** Checked in the statement itself: a download started meanwhile keeps its playlist. */
+        @Query("""DELETE FROM downloaded_playlists WHERE id = :playlistId AND id > 0 AND isUserCreated = 0 AND isDownloaded = 0
+            AND (localCoverPath IS NULL OR localCoverPath = '')
+            AND NOT EXISTS (SELECT 1 FROM playlist_track_cross_ref R INNER JOIN downloaded_tracks T ON T.id = R.trackId
+                            WHERE R.playlistId = downloaded_playlists.id AND T.localAudioPath != '')""")
+        suspend fun deleteLikedPlaylistCopy(playlistId: Long): Int
+
         @Query("DELETE FROM playlist_track_cross_ref WHERE playlistId = :playlistId AND trackId = :trackId")
         suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: Long)
 
@@ -87,6 +198,9 @@
 
         @Query("SELECT * FROM downloaded_playlists")
         suspend fun getAllPlaylistsList(): List<LocalPlaylist>
+
+        @Query("SELECT id FROM downloaded_playlists")
+        suspend fun getAllPlaylistIdsSync(): List<Long>
 
         @Query("UPDATE downloaded_playlists SET isDownloaded = :isDownloaded WHERE id = :playlistId")
         suspend fun setPlaylistDownloaded(playlistId: Long, isDownloaded: Boolean)
@@ -215,20 +329,14 @@
             """)
         suspend fun getTracksForPlaylistSync(playlistId: Long): List<LocalTrack>
 
-        /** One row per playlist: how many tracks are really on disk and the first usable cover. Replaces a query per playlist. */
         @Query("""
-            SELECT R.playlistId AS playlistId,
-                   SUM(CASE WHEN T.localAudioPath != '' THEN 1 ELSE 0 END) AS downloadedCount,
-                   (SELECT CASE WHEN T2.localArtworkPath != '' THEN T2.localArtworkPath ELSE T2.artworkUrl END
-                      FROM playlist_track_cross_ref R2
-                      INNER JOIN downloaded_tracks T2 ON T2.id = R2.trackId
-                      WHERE R2.playlistId = R.playlistId AND (T2.localArtworkPath != '' OR T2.artworkUrl != '')
-                      ORDER BY R2.addedAt ASC LIMIT 1) AS firstArt
-            FROM playlist_track_cross_ref R
-            INNER JOIN downloaded_tracks T ON T.id = R.trackId
-            GROUP BY R.playlistId
+            SELECT EXISTS(
+                SELECT 1 FROM playlist_track_cross_ref AS ref
+                INNER JOIN downloaded_tracks AS track ON track.id = ref.trackId
+                WHERE ref.playlistId = :playlistId AND track.localAudioPath != ''
+            )
         """)
-        suspend fun getPlaylistDownloadStats(): List<PlaylistDownloadStat>
+        suspend fun hasDownloadedPlaylistTrack(playlistId: Long): Boolean
 
         @Query("DELETE FROM play_history")
         suspend fun clearHistory()
@@ -239,11 +347,8 @@
         @Query("DELETE FROM play_history WHERE type != 'TRACK'")
         suspend fun clearContextsHistory()
 
-        @Query("DELETE FROM play_history WHERE originalUrl = 'your_mix' OR originalUrl LIKE '%your_mix%' OR id = 'your_mix' OR id LIKE '%your_mix%'")
-        suspend fun deleteMixHistory()
-
-        @Query("DELETE FROM play_history WHERE originalUrl = 'my_wave' OR originalUrl LIKE '%my_wave%' OR id = 'my_wave' OR id LIKE '%my_wave%' OR id LIKE '%wave%' OR title = 'MyWave' OR title LIKE '%MyWave%'")
-        suspend fun deleteWaveHistory()
+        @Query("DELETE FROM play_history WHERE type != 'TRACK' AND (id IN (:routeIds) OR originalUrl IN (:routeIds))")
+        suspend fun deleteGeneratedMixHistory(routeIds: List<String>)
 
         // listening stats
         //
@@ -288,6 +393,9 @@
          */
         @Insert(onConflict = OnConflictStrategy.IGNORE)
         suspend fun insertStatsEvents(events: List<ListeningStatsEvent>): List<Long>
+
+        @Query("SELECT syncEventId FROM listening_stats WHERE syncEventId IN (:ids) AND syncEventId IS NOT NULL")
+        suspend fun storedListenIds(ids: List<String>): List<String>
 
         @Query("SELECT * FROM listening_stats WHERE timestamp >= :since ORDER BY timestamp DESC")
         suspend fun getEventsAfter(since: Long): List<ListeningStatsEvent>
@@ -397,6 +505,9 @@
         @Query("SELECT * FROM track_trim WHERE trackId = :trackId")
         suspend fun getTrackTrim(trackId: Long): TrackTrimRow?
 
+        @Query("SELECT * FROM track_trim")
+        suspend fun getAllTrackTrims(): List<TrackTrimRow>
+
         @Query("SELECT trackId FROM track_trim")
         suspend fun getTrimmedTrackIds(): List<Long>
 
@@ -432,6 +543,9 @@
 
         @Query("UPDATE library_folders SET name = :newName WHERE id = :folderId")
         suspend fun renameFolder(folderId: Long, newName: String)
+
+        @Query("UPDATE library_folders SET localCoverPath = :localCoverPath WHERE id = :folderId")
+        suspend fun updateFolderCover(folderId: Long, localCoverPath: String?)
 
         @Query("UPDATE library_folders SET isPinned = :isPinned WHERE id = :folderId")
         suspend fun setFolderPinned(folderId: Long, isPinned: Boolean)
@@ -559,7 +673,7 @@
             BlockedContent::class,
             QueueHistoryEntity::class
         ],
-        version = 28,
+        version = 29,
         exportSchema = false
     )
     abstract class AppDatabase : RoomDatabase() {
@@ -743,6 +857,13 @@
                 }
             }
 
+            /** Optional custom cover image path for library folders. */
+            val MIGRATION_28_29 = object : Migration(28, 29) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE library_folders ADD COLUMN localCoverPath TEXT")
+                }
+            }
+
             @Volatile private var INSTANCE: AppDatabase? = null
             fun getDatabase(context: Context): AppDatabase {
                 return INSTANCE ?: synchronized(this) {
@@ -751,7 +872,7 @@
                         AppDatabase::class.java,
                         "soundtune_db"
                     )
-                        .addMigrations(MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
+                        .addMigrations(MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29)
                         .fallbackToDestructiveMigration()
                         .build()
                     INSTANCE = instance

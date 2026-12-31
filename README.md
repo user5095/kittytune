@@ -288,3 +288,5 @@ KittyTune is licensed under **GNU GPL v3.0**. See the [LICENSE](LICENSE) file fo
 <p align="center">
   made with (=｀ω´=) and too many ideas by <a href="https://github.com/alan7383">alan7383</a>
 </p>
+
+Reactions use Twemoji artwork by Twitter, Inc. and the Twemoji contributors. [Twemoji](https://github.com/jdecked/twemoji) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)

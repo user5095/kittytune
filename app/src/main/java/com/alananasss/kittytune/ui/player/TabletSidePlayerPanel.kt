@@ -1,6 +1,7 @@
 package com.alananasss.kittytune.ui.player
 
 import com.alananasss.kittytune.ui.common.HapticKind
+import com.alananasss.kittytune.ui.player.lyrics.lyricsSwitchTransitionSpec
 import com.alananasss.kittytune.ui.common.hapticAction
 import com.alananasss.kittytune.audio.haptics.performAppHaptic
 import com.alananasss.kittytune.ui.common.hapticClickable
@@ -277,14 +278,86 @@ fun TabletSidePlayerPanel(
                     )
 
                     2 -> {
-                        if (viewModel.lyricsLines.isNotEmpty()) {
-                            LyricsEnhancedView(
-                                viewModel = viewModel,
-                                isSidebar = true,
-                                textColorOverride = MaterialTheme.colorScheme.onSurface,
+                        val source = viewModel.currentLyricsSource?.let {
+                            com.alananasss.kittytune.data.lyrics.providers.PreferredLyricsProvider.fromName(it)?.displayName ?: it
+                        }
+                        val syncLabel = com.alananasss.kittytune.ui.player.lyrics.localizedLyricsSyncLabel(
+                            viewModel.lyricsLines,
+                            viewModel.rawPlainLyrics,
+                        )
+                        val nowShowingText = source?.let {
+                            com.alananasss.kittytune.ui.player.lyrics.formatNowShowingWithSyncMode(
+                                stringResource(R.string.lyrics_search_now_showing, it),
+                                syncLabel,
                             )
-                        } else {
-                            ThemedPlainLyricsView(viewModel = viewModel, isThemeBg = true, isSidebar = true)
+                        } ?: if (viewModel.isLyricsLoading) stringResource(R.string.lyrics_searching) else ""
+                        val snapshot = com.alananasss.kittytune.ui.player.lyrics.rememberSettledLyricsSnapshot(
+                            trackKey = viewModel.uiCurrentTrack?.let { "${it.source}:${it.id}" },
+                            lines = viewModel.lyricsLines.toList(),
+                            plainText = viewModel.rawPlainLyrics,
+                            isLoading = viewModel.isLyricsLoading,
+                            revision = viewModel.lyricsRevision,
+                        )
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = nowShowingText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = hapticAction(HapticKind.UI) { viewModel.isSearchingLyrics = true },
+                                    shapes = IconButtonDefaults.shapes(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = stringResource(R.string.lyrics_manual_search),
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                IconButton(
+                                    onClick = hapticAction(HapticKind.UI) { viewModel.showLyricsSheet = true },
+                                    shapes = IconButtonDefaults.shapes(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.OpenInFull,
+                                        contentDescription = stringResource(R.string.desc_fullscreen),
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                            AnimatedContent(
+                                targetState = snapshot,
+                                transitionSpec = { lyricsSwitchTransitionSpec() },
+                                contentKey = { "${it.trackKey}_${it.hasContent}_${it.isLoading}_${it.revision}" },
+                                label = "tabletPanelLyricsSwitch",
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                            ) { snap ->
+                                if (snap.lines.isNotEmpty()) {
+                                    LyricsEnhancedView(
+                                        viewModel = viewModel,
+                                        isSidebar = true,
+                                        textColorOverride = MaterialTheme.colorScheme.onSurface,
+                                        linesOverride = snap.lines,
+                                        trackKeyOverride = snap.trackKey,
+                                    )
+                                } else {
+                                    ThemedPlainLyricsView(
+                                        viewModel = viewModel,
+                                        isThemeBg = true,
+                                        isSidebar = true,
+                                        plainTextOverride = snap.plainText,
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -316,8 +389,6 @@ private fun DesktopTrackInfoTabContent(
     val context = LocalContext.current
     val myId = viewModel.currentUserId
     val isGuest = myId == 0L
-    val loginToCommentMsg = stringResource(R.string.login_to_comment)
-    val loginToInteractMsg = stringResource(R.string.login_to_interact)
     val replyingTo = viewModel.replyingToComment
 
     val animatedColor by animateColorAsState(
@@ -327,107 +398,79 @@ private fun DesktopTrackInfoTabContent(
     )
 
     var commentToDelete by remember { mutableStateOf<Comment?>(null) }
-    var newCommentText by remember { mutableStateOf("") }
+    var newCommentText by remember(track.id) { viewModel.commentDraft(track.id) }
 
     LaunchedEffect(replyingTo) {
         if (replyingTo != null) {
             val username = replyingTo.user?.username ?: ""
-            newCommentText = "@$username: "
+            if (username.isNotBlank() && !newCommentText.startsWith("@$username")) {
+                newCommentText = com.alananasss.kittytune.data.network.sanitizeCommentInput("@$username ")
+            }
         }
     }
 
     LaunchedEffect(track.id) {
         if (track.id > 0L) {
+            viewModel.bindCommentsComposer(track.id)
             viewModel.loadComments(refresh = true, specificTrack = track)
         }
     }
 
     val organizedComments = remember(viewModel.commentsList.toList()) {
-        val list = mutableListOf<Comment>()
-        val alreadyNestedIds = mutableSetOf<Long>()
-        for (c in viewModel.commentsList) {
-            c.replies?.forEach { r -> if (r.id > 0) alreadyNestedIds.add(r.id) }
-        }
-        val mentionRegex = Regex("""^@([^:\n]+?)(?::\s*|\s+|$)""")
-        for (comment in viewModel.commentsList) {
-            if (alreadyNestedIds.contains(comment.id)) {
-                continue
-            }
-            if (comment.body.trim().startsWith("@") && list.isNotEmpty()) {
-                val match = mentionRegex.find(comment.body.trim())
-                val targetUser = match?.groupValues?.getOrNull(1)
-                val parentIndex = list.indexOfLast {
-                    it.trackTimestamp == comment.trackTimestamp && (targetUser == null || it.user?.username.equals(targetUser, ignoreCase = true))
-                }.takeIf { it != -1 } ?: list.indexOfLast {
-                    it.trackTimestamp != null && it.trackTimestamp == comment.trackTimestamp
-                }.takeIf { it != -1 } ?: list.indexOfLast {
-                    targetUser != null && it.user?.username.equals(targetUser, ignoreCase = true)
-                }
-
-                if (parentIndex != -1) {
-                    val parent = list[parentIndex]
-                    val existingReplies = parent.replies ?: emptyList()
-                    if (existingReplies.none { it.id == comment.id }) {
-                        list[parentIndex] = parent.copy(replies = existingReplies + comment)
-                    }
-                    continue
-                }
-            }
-            list.add(comment)
-        }
-        list
+        commentRoots(viewModel.commentsList)
     }
 
-    if (commentToDelete != null) {
-        AlertDialog(
-            onDismissRequest = { commentToDelete = null },
-            title = { Text(stringResource(R.string.dialog_delete_comment_title)) },
-            text = { Text(stringResource(R.string.dialog_delete_comment_msg)) },
-            confirmButton = {
-                TextButton(
-                    onClick = hapticAction(HapticKind.UI) {
-                        viewModel.deleteComment(commentToDelete!!)
-                        commentToDelete = null
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) {
-                    Text(stringResource(R.string.btn_delete))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = hapticAction(HapticKind.UI) { commentToDelete = null },
-                    shapes = ButtonDefaults.shapes()
-                ) {
-                    Text(stringResource(R.string.btn_cancel))
-                }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    commentToDelete?.let { comment ->
+        DeleteCommentDialog(onConfirm = { viewModel.deleteComment(comment) }, onClose = { commentToDelete = null })
+    }
+
+    val isExternalTrack = track.source in listOf("deezer", "tidal", "qobuz", "youtube", "youtube_music", "spotify", "vk") ||
+        track.user?.urn?.startsWith("deezer:") == true ||
+        track.user?.urn?.startsWith("tidal:") == true ||
+        track.user?.urn?.startsWith("qobuz:") == true
+    val showStatsRow = !isExternalTrack && (track.playbackCount > 0 || track.likesCount > 0 || track.repostsCount > 0)
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isCompactHeight = maxHeight < 680.dp
+        val itemSpacing = if (isCompactHeight) 10.dp else 16.dp
+        val topPadding = if (isCompactHeight) 8.dp else 12.dp
+        val controlsSpacing = if (isCompactHeight) 8.dp else 16.dp
+        val statsVerticalPadding = if (isCompactHeight) 0.dp else 4.dp
+        val belowCoverReserve = if (isCompactHeight) {
+            if (showStatsRow) 288.dp else 246.dp
+        } else {
+            340.dp
+        }
+        val maxArtworkSize = minOf(
+            (maxWidth - 32.dp).coerceAtLeast(120.dp),
+            (maxHeight - belowCoverReserve).coerceAtLeast(140.dp)
         )
-    }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp)
-    ) {
-        item {
-            AsyncImage(
-                model = track.fullResArtwork,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1f)
-                    .shadow(12.dp, RoundedCornerShape(16.dp), spotColor = animatedColor)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .viewableCover(track.fullResArtwork)
-            )
-        }
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(itemSpacing),
+            contentPadding = PaddingValues(top = topPadding, bottom = 32.dp)
+        ) {
+            item {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = track.fullResArtwork,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(maxArtworkSize)
+                            .shadow(12.dp, RoundedCornerShape(16.dp), spotColor = animatedColor)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .viewableCover(track.fullResArtwork)
+                    )
+                }
+            }
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -445,7 +488,7 @@ private fun DesktopTrackInfoTabContent(
                         modifier = Modifier
                             .weight(1f, fill = false)
                             .hapticClickable {
-                                track.user?.id?.let { if (it > 0) onNavigateToArtist(it) }
+                                viewModel.navigateToTrackArtist(track)
                             }
                     ) {
                         Text(
@@ -482,16 +525,12 @@ private fun DesktopTrackInfoTabContent(
             }
         }
 
-        val isExternalTrack = track.source in listOf("deezer", "tidal", "qobuz", "youtube", "youtube_music", "spotify", "vk") ||
-            track.user?.urn?.startsWith("deezer:") == true ||
-            track.user?.urn?.startsWith("tidal:") == true ||
-            track.user?.urn?.startsWith("qobuz:") == true
-        if (!isExternalTrack && (track.playbackCount > 0 || track.likesCount > 0 || track.repostsCount > 0)) {
+        if (showStatsRow) {
             item {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = statsVerticalPadding),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -533,7 +572,7 @@ private fun DesktopTrackInfoTabContent(
         item {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(controlsSpacing)
             ) {
                 PlayerProgress(viewModel, MaterialTheme.colorScheme.onSurface)
 
@@ -728,25 +767,28 @@ private fun DesktopTrackInfoTabContent(
                     }
                 }
                 if (isGuest) {
+                    CommentGuestLoginPill(
+                        onLoginClick = { viewModel.requestLogin() },
+                    )
+                } else if (track.commentable == false) {
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .hapticClickable { Toast.makeText(context, loginToCommentMsg, Toast.LENGTH_SHORT).show() }
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Box(
                             modifier = Modifier.padding(vertical = 12.dp, horizontal = 16.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = loginToCommentMsg,
+                                text = stringResource(R.string.comments_disabled),
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                 } else {
+                    CommentLengthIndicator(length = newCommentText.length)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -754,7 +796,10 @@ private fun DesktopTrackInfoTabContent(
                     ) {
                         OutlinedTextField(
                             value = newCommentText,
-                            onValueChange = { newCommentText = it },
+                            onValueChange = {
+                                viewModel.clearCommentsActionError()
+                                newCommentText = com.alananasss.kittytune.data.network.sanitizeCommentInput(it)
+                            },
                             modifier = Modifier.weight(1f),
                             placeholder = {
                                 Text(if (replyingTo != null) "Write a reply..." else stringResource(R.string.add_comment_hint))
@@ -765,10 +810,7 @@ private fun DesktopTrackInfoTabContent(
                         )
                         IconButton(
                             onClick = hapticAction(HapticKind.UI) {
-                                if (newCommentText.isNotBlank()) {
-                                    viewModel.postComment(newCommentText, null)
-                                    newCommentText = ""
-                                }
+                                viewModel.postComment(newCommentText, null, track)
                             },
                             shapes = IconButtonDefaults.shapes(),
                             enabled = !viewModel.isPostingComment && newCommentText.isNotBlank(),
@@ -789,6 +831,12 @@ private fun DesktopTrackInfoTabContent(
                         }
                     }
                 }
+                CommentActionErrorBanner(
+                    errorMessage = viewModel.commentsActionError,
+                    needsLogin = viewModel.commentsActionErrorNeedsLogin,
+                    onLoginClick = { viewModel.requestLogin() },
+                    onDismiss = { viewModel.clearCommentsActionError() },
+                )
             }
         }
 
@@ -805,12 +853,49 @@ private fun DesktopTrackInfoTabContent(
             }
         } else if (organizedComments.isEmpty()) {
             item {
-                Text(
-                    text = stringResource(R.string.comment_no_comments),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
+                val emptyError = viewModel.commentsErrorMessage
+                val emptyText = when {
+                    track.commentable == false -> stringResource(R.string.comments_disabled)
+                    emptyError != null -> emptyError
+                    track.revealComments == false -> stringResource(R.string.comments_private)
+                    else -> stringResource(R.string.comment_no_comments)
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = emptyText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (track.commentable == false) {
+                        Text(
+                            text = stringResource(R.string.comments_disabled_sub),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (emptyError != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = hapticAction(HapticKind.UI) {
+                                    viewModel.loadComments(refresh = true, specificTrack = track)
+                                }
+                            ) {
+                                Text(stringResource(R.string.btn_retry))
+                            }
+                            if (viewModel.commentsErrorNeedsLogin) {
+                                Button(
+                                    onClick = hapticAction(HapticKind.UI) {
+                                        viewModel.requestLogin()
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.nav_login))
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else {
             itemsIndexed(organizedComments, key = { _, comment -> comment.id }) { index, comment ->
@@ -843,6 +928,7 @@ private fun DesktopTrackInfoTabContent(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1080,7 +1166,7 @@ private fun TabletQueueList(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.hapticClickable {
-                                            trackItem.user?.id?.let { if (it > 0) onNavigateToArtist(it) }
+                                            viewModel.navigateToTrackArtist(trackItem)
                                         }
                                     ) {
                                         Text(
@@ -1105,7 +1191,7 @@ private fun TabletQueueList(
                                 trackItem.actualDurationMs.takeIf { it > 0 }?.let { durMs ->
                                     Text(
                                         text = makeTimeString(durMs),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                         modifier = Modifier.padding(horizontal = 4.dp)
                                     )

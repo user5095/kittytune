@@ -112,7 +112,7 @@ fun SyncSettingsScreen(
 ) {
     SettingsFolderScreen(
         title = stringResource(R.string.sync_title),
-        pages = SettingsSubPage.syncPages,
+        pages = SettingsCategory.SYNC.pages,
         navController = navController,
         onBackClick = onBackClick
     )
@@ -378,8 +378,10 @@ private fun MyCodeSheet(onDismiss: () -> Unit) {
     val wasRunning = remember { SyncService.isRunning }
 
     DisposableEffect(Unit) {
+        SyncService.beginPairingWindow()
         onDispose {
             SyncDiscovery.isAdvertising = false
+            SyncService.endPairingWindow()
             SyncService.finishPairing(wasRunning)
         }
     }
@@ -517,8 +519,8 @@ fun SyncOptionsScreen(onBackClick: () -> Unit) {
                             playerPrefs.setSyncLikesEnabled(it)
                             if (it) {
                                 scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                    SyncLikes.seedMissing()
-                                    SyncLikes.seedMissingPlaylists()
+                                    SyncLikes.seedAllMissing()
+                                    com.alananasss.kittytune.data.sync.SyncApply.replayFavorites()
                                     SyncScheduler.triggerImmediateSync("likes_toggled")
                                 }
                             }

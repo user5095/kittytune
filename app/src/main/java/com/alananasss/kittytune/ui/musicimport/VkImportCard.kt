@@ -21,10 +21,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -145,7 +146,7 @@ fun VkImportCard(
                     }
                     is VkImportState.Problem -> ProblemLine(shown)
                     is VkImportState.Ready -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        PlaylistHeader(shown.playlist, stringResource(R.string.vk_import_tracks, shown.playlist.tracks.size))
+                        PlaylistHeader(shown.playlist, pluralStringResource(R.plurals.vk_import_tracks, shown.playlist.tracks.size, shown.playlist.tracks.size))
                         Button(onClick = hapticAction(HapticKind.UI) { VkImportSession.start() }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(48.dp)) {
                             Icon(Icons.Rounded.QueueMusic, null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
@@ -213,7 +214,7 @@ private fun DoneSection(done: VkImportState.Done, onOpenPlaylist: (Long) -> Unit
             Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(10.dp))
             Text(
-                stringResource(R.string.vk_import_done, result.imported, done.playlist.tracks.size, done.playlist.title),
+                pluralStringResource(R.plurals.vk_import_done, done.playlist.tracks.size, result.imported, done.playlist.tracks.size, done.playlist.title),
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
             )
@@ -228,11 +229,11 @@ private fun DoneSection(done: VkImportState.Done, onOpenPlaylist: (Long) -> Unit
                 Icon(if (showMissing) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
             }
             AnimatedVisibility(showMissing) {
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 240.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    result.missing.forEach { track ->
+                    items(result.missing) { track ->
                         Text(
                             "${track.artist} — ${track.title}",
                             style = MaterialTheme.typography.bodySmall,

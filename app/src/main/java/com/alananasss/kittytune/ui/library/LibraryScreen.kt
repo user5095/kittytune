@@ -12,7 +12,16 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -72,6 +81,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -103,7 +113,13 @@ import com.alananasss.kittytune.domain.User
 import com.alananasss.kittytune.ui.common.ExpressiveConnectedButtonGroup
 import com.alananasss.kittytune.ui.common.KittyModalBottomSheet
 import com.alananasss.kittytune.ui.common.ShimmerBox
+import com.alananasss.kittytune.ui.common.ShimmerCircle
+import com.alananasss.kittytune.ui.common.ShimmerHost
 import com.alananasss.kittytune.ui.common.ShimmerLine
+import com.alananasss.kittytune.ui.common.shimmerCardSubtitleFraction
+import com.alananasss.kittytune.ui.common.shimmerCardTitleFraction
+import com.alananasss.kittytune.ui.common.shimmerSubtitleFraction
+import com.alananasss.kittytune.ui.common.shimmerTitleFraction
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 import com.alananasss.kittytune.ui.profile.ArtistAvatar
 import com.alananasss.kittytune.data.local.toTrack
@@ -242,6 +258,57 @@ fun LibraryScreen(
     var selectedPlaylistForMenu by remember { mutableStateOf<Playlist?>(null) }
     var selectedFolderForMenu by remember { mutableStateOf<LibraryFolder?>(null) }
 
+    var folderCoverTargetId by remember { mutableStateOf<Long?>(null) }
+    var folderCoverTargetName by remember { mutableStateOf("") }
+    var tempFolderCoverBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showFolderCoverCropDialog by remember { mutableStateOf(false) }
+    var pendingFolderGifUri by remember { mutableStateOf<Uri?>(null) }
+
+    val folderCoverPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = { uri ->
+            val targetId = folderCoverTargetId
+            if (uri == null || targetId == null) {
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
+                return@rememberLauncherForActivityResult
+            }
+            if (com.alananasss.kittytune.utils.GifUtils.isGif(context.contentResolver, uri)) {
+                val size = com.alananasss.kittytune.utils.GifUtils.contentSize(context.contentResolver, uri)
+                if (size < 0 || com.alananasss.kittytune.utils.GifUtils.isAcceptableGifCoverSize(size)) {
+                    pendingFolderGifUri = uri
+                } else {
+                    folderCoverTargetId = null
+                    folderCoverTargetName = ""
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.gif_cover_too_large, com.alananasss.kittytune.utils.GifUtils.MAX_GIF_COVER_MB),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@rememberLauncherForActivityResult
+            }
+            try {
+                val bitmap = if (Build.VERSION.SDK_INT < 28) {
+                    @Suppress("DEPRECATION")
+                    MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+                } else {
+                    val source = ImageDecoder.createSource(context.contentResolver, uri)
+                    ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                        decoder.isMutableRequired = true
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                }
+                tempFolderCoverBitmap = bitmap
+                showFolderCoverCropDialog = true
+            } catch (_: Exception) {
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
+                Toast.makeText(context, context.getString(R.string.folder_cover_invalid), Toast.LENGTH_LONG).show()
+            }
+        }
+    )
+
     var showMoveTargetSheet by remember { mutableStateOf(false) }
     var movingItemKey by remember { mutableStateOf<String?>(null) }
     var movingFolderId by remember { mutableStateOf<Long?>(null) }
@@ -259,7 +326,8 @@ fun LibraryScreen(
     val downloadedIds by DownloadManager.downloadedIds.collectAsState()
     val userDbPlaylists by DownloadManager.getUserPlaylistsFlow().collectAsState(initial = emptyList())
 
-    val isLikesDownloading = DownloadManager.isPlaylistDownloading(DownloadManager.LIKES_BATCH_ID)
+    val downloadBatches by DownloadManager.batches.collectAsState()
+    val isLikesDownloading = DownloadManager.LIKES_BATCH_ID in downloadBatches
     val downloadedLikesCount = remember(likedTracks, downloadedIds) {
         likedTracks.count { downloadedIds.contains(it.id) }
     }
@@ -285,7 +353,7 @@ fun LibraryScreen(
         val permalink = playlist.permalinkUrl ?: playlist.permalink
         if (playlist.urn?.startsWith("soundcloud:system-playlists:") == true) {
             return try {
-                val pl = api.getSystemPlaylist(playlist.urn!!)
+                val pl = com.alananasss.kittytune.data.network.SoundCloudPlaylistRepository.fetcher.fetchPlaylistResult(api, playlist.urn!!).playlist
                 val raw = pl.tracks ?: emptyList()
                 com.alananasss.kittytune.data.DownloadManager.hydrateTracksIfNeeded(raw)
             } catch (e: Exception) {
@@ -295,7 +363,7 @@ fun LibraryScreen(
         if (permalink != null && (permalink.contains("discover/sets/") || permalink.contains("your-playback") || permalink.contains("system-playlists"))) {
             return try {
                 val fullUrl = if (permalink.startsWith("http")) permalink else "https://soundcloud.com/${permalink.removePrefix("/")}"
-                val pl = api.resolvePlaylist(fullUrl)
+                val pl = com.alananasss.kittytune.data.network.SoundCloudPlaylistRepository.fetcher.resolvePlaylist(api, fullUrl)
                 val raw = pl.tracks ?: emptyList()
                 com.alananasss.kittytune.data.DownloadManager.hydrateTracksIfNeeded(raw)
             } catch (e: Exception) {
@@ -304,7 +372,8 @@ fun LibraryScreen(
         }
         if (playlist.id > 0) {
             return try {
-                val raw = api.getPlaylist(playlist.id).tracks ?: emptyList()
+                com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.rememberFromPlaylist(playlist)
+                val raw = com.alananasss.kittytune.data.network.SoundCloudPlaylistRepository.fetcher.fetchPlaylistResult(api, com.alananasss.kittytune.data.network.playlistUrnForId(playlist.id), playlist.secretToken).playlist.let { com.alananasss.kittytune.data.DownloadManager.joinPlaylistParts(it) }.tracks ?: emptyList()
                 com.alananasss.kittytune.data.DownloadManager.hydrateTracksIfNeeded(raw)
             } catch (e: Exception) {
                 emptyList()
@@ -389,7 +458,7 @@ fun LibraryScreen(
                                     val api = com.alananasss.kittytune.data.network.RetrofitClient.create(context)
                                     for (i in 0..15) {
                                         try {
-                                            api.getPlaylist(id)
+                                            com.alananasss.kittytune.data.network.SoundCloudPlaylistRepository.fetcher.fetchPlaylistResult(api, com.alananasss.kittytune.data.network.playlistUrnForId(id), forceRefresh = true)
                                             break
                                         } catch (e: Exception) {
                                             kotlinx.coroutines.delay(1000)
@@ -487,6 +556,62 @@ fun LibraryScreen(
                 ) {
                     Text(stringResource(R.string.btn_cancel))
                 }
+            }
+        )
+    }
+
+    if (showFolderCoverCropDialog && tempFolderCoverBitmap != null) {
+        val targetId = folderCoverTargetId
+        val targetName = folderCoverTargetName
+        com.alananasss.kittytune.ui.profile.AvatarCropDialog(
+            bitmap = tempFolderCoverBitmap,
+            username = targetName,
+            description = stringResource(R.string.folder_crop_artwork_desc),
+            onDismiss = {
+                showFolderCoverCropDialog = false
+                tempFolderCoverBitmap = null
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
+            },
+            onSave = { croppedBitmap ->
+                if (targetId != null) {
+                    libraryViewModel.setFolderCover(targetId, croppedBitmap) { saved ->
+                        if (!saved) {
+                            Toast.makeText(context, context.getString(R.string.folder_cover_invalid), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                showFolderCoverCropDialog = false
+                tempFolderCoverBitmap = null
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
+            }
+        )
+    }
+
+    if (pendingFolderGifUri != null) {
+        val gifUri = pendingFolderGifUri!!
+        val targetId = folderCoverTargetId
+        GifCoverPreviewDialog(
+            uri = gifUri,
+            onDismiss = {
+                pendingFolderGifUri = null
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
+            },
+            onConfirm = {
+                if (targetId != null) {
+                    libraryViewModel.setFolderGifCover(targetId, gifUri) { saved ->
+                        Toast.makeText(
+                            context,
+                            context.getString(if (saved) R.string.gif_cover_set_done else R.string.folder_cover_invalid),
+                            if (saved) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                pendingFolderGifUri = null
+                folderCoverTargetId = null
+                folderCoverTargetName = ""
             }
         )
     }
@@ -697,6 +822,20 @@ fun LibraryScreen(
                             }
                         }
                     )
+                    // Out of the library without deleting or unliking it; HiddenItemsSheet brings it back.
+                    add(PlaylistActionItem(Icons.Rounded.VisibilityOff, context.getString(R.string.lib_hide)) {
+                        hideFromLibrary(
+                            context,
+                            com.alananasss.kittytune.data.LibraryHidden.Entry(
+                                key = canonicalKey,
+                                title = playlist.title ?: "",
+                                subtitle = playlist.user?.username,
+                                artworkUrl = playlist.fullResArtwork,
+                                kind = if (playlist.isRealAlbum) com.alananasss.kittytune.data.LibraryHidden.Kind.ALBUM else com.alananasss.kittytune.data.LibraryHidden.Kind.PLAYLIST,
+                            ),
+                        )
+                        selectedPlaylistForMenu = null
+                    })
                     add(PlaylistActionItem(Icons.Rounded.Info, context.getString(R.string.menu_playlist_details)) {
                         val targetPlaylist = playlist
                         selectedPlaylistForMenu = null
@@ -747,11 +886,11 @@ fun LibraryScreen(
                 }
                 if (permalink.isNotEmpty()) {
                     add(PlaylistActionItem(Icons.Outlined.Share, context.getString(R.string.btn_share)) {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, permalink)
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.btn_share)))
+                        com.alananasss.kittytune.ui.share.ShareLink.request(
+                            context,
+                            com.alananasss.kittytune.ui.share.ShareLink.shareableOf(playlist.copy(permalinkUrl = permalink)),
+                            permalink,
+                        )
                         selectedPlaylistForMenu = null
                     })
                 }
@@ -817,12 +956,11 @@ fun LibraryScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val typeLabel = if (playlist.isRealAlbum) stringResource(R.string.release_kind_album) else stringResource(R.string.search_kind_playlist)
+                        val trackCount = playlist.trackCount?.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.playlist_num_tracks, it, it) }
+                        val detail = trackCount ?: (playlist.user?.username ?: stringResource(R.string.me_artist))
                         Text(
-                            text = "${stringResource(R.string.lib_playlists)} • ${
-                                playlist.user?.username ?: stringResource(
-                                    R.string.me_artist
-                                )
-                            }",
+                            text = "$typeLabel • $detail",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -950,7 +1088,7 @@ fun LibraryScreen(
     if (showLikedTracksMenu) {
         val primaryColor = MaterialTheme.colorScheme.primary
         val likedActionItems =
-            remember(isLikedPinned, isLikesFullyDownloaded, isLikesDownloading, likedTracks, primaryColor, trackRemovalMethod) {
+            remember(isLikedPinned, isLikesFullyDownloaded, isLikesDownloading, downloadedLikesCount, likedTracks, primaryColor, trackRemovalMethod) {
                 mutableListOf<PlaylistActionItem>().apply {
                     add(
                         PlaylistActionItem(
@@ -976,9 +1114,11 @@ fun LibraryScreen(
                         })
 
                     val dlIcon =
-                        if (isLikesFullyDownloaded) Icons.Rounded.Delete else if (isLikesDownloading) Icons.Rounded.Downloading else Icons.Rounded.Download
+                        if (isLikesFullyDownloaded) Icons.Rounded.Delete else if (isLikesDownloading) Icons.Rounded.Close else Icons.Rounded.Download
                     val dlText =
-                        if (isLikesFullyDownloaded) context.getString(R.string.btn_delete) else context.getString(R.string.btn_download)
+                        if (isLikesFullyDownloaded) context.getString(R.string.btn_delete)
+                        else if (isLikesDownloading) context.getString(R.string.playlist_menu_cancel_download)
+                        else context.getString(R.string.btn_download)
                     val dlTint = if (isLikesFullyDownloaded) Color(0xFFE53935) else null
 
                     add(
@@ -993,9 +1133,21 @@ fun LibraryScreen(
                             } else if (isLikesDownloading) {
                                 DownloadManager.cancelBatch(DownloadManager.LIKES_BATCH_ID)
                             } else {
-                                DownloadManager.downloadBatch(likedTracks, DownloadManager.LIKES_BATCH_ID)
+                                DownloadPrompt.askLikes(context.getString(R.string.lib_liked_tracks), likedTracks)
                             }
                         })
+                    // Picking some songs or stopping early leaves the likes half saved, which can be removed as well.
+                    if (!isLikesFullyDownloaded && !isLikesDownloading && downloadedLikesCount > 0) {
+                        add(
+                            PlaylistActionItem(
+                                icon = Icons.Rounded.Delete,
+                                text = context.getString(R.string.playlist_menu_remove_download),
+                                tint = Color(0xFFE53935)
+                            ) {
+                                showLikedTracksMenu = false
+                                showDeleteLikedTracksDialog = true
+                            })
+                    }
                 }
             }
 
@@ -1264,6 +1416,10 @@ fun LibraryScreen(
         val subtitle =
             if (plCount == 0 && fCount == 0) stringResource(R.string.lib_folder_empty) else if (fCount > 0) "$plText, $fText" else plText
 
+        val folderCoverFile = remember(folder.localCoverPath) {
+            com.alananasss.kittytune.data.local.FolderCovers.existingFile(folder.localCoverPath)
+        }
+
         ModalBottomSheet(
             onDismissRequest = { selectedFolderForMenu = null }
         ) {
@@ -1285,12 +1441,21 @@ fun LibraryScreen(
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Folder,
-                            contentDescription = null,
-                            modifier = Modifier.size(32.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (folderCoverFile != null) {
+                            AsyncImage(
+                                model = folderCoverFile,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Folder,
+                                contentDescription = null,
+                                modifier = Modifier.size(32.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(16.dp))
                     Column {
@@ -1332,6 +1497,27 @@ fun LibraryScreen(
                     )
                 }
 
+                if (!isInsideFolder) {
+                    val folderContext = LocalContext.current
+                    ListItem(
+                        headlineContent = { Text(stringResource(R.string.lib_hide)) },
+                        leadingContent = { Icon(Icons.Rounded.VisibilityOff, contentDescription = null) },
+                        modifier = Modifier.hapticClickable {
+                            hideFromLibrary(
+                                folderContext,
+                                com.alananasss.kittytune.data.LibraryHidden.Entry(
+                                    key = "folder_${folder.id}",
+                                    title = folder.name,
+                                    subtitle = subtitle,
+                                    artworkUrl = folderCoverFile?.absolutePath,
+                                    kind = com.alananasss.kittytune.data.LibraryHidden.Kind.FOLDER,
+                                ),
+                            )
+                            selectedFolderForMenu = null
+                        }
+                    )
+                }
+
                 ListItem(
                     headlineContent = { Text(stringResource(R.string.menu_move_to_folder)) },
                     leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null) },
@@ -1362,6 +1548,30 @@ fun LibraryScreen(
                         folderToRename = folder
                     }
                 )
+
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.menu_folder_change_cover)) },
+                    leadingContent = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                    modifier = Modifier.hapticClickable {
+                        folderCoverTargetId = folder.id
+                        folderCoverTargetName = folder.name
+                        selectedFolderForMenu = null
+                        folderCoverPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    }
+                )
+
+                if (folderCoverFile != null) {
+                    ListItem(
+                        headlineContent = { Text(stringResource(R.string.menu_folder_remove_cover)) },
+                        leadingContent = { Icon(Icons.Rounded.HideImage, contentDescription = null) },
+                        modifier = Modifier.hapticClickable {
+                            libraryViewModel.removeFolderCover(folder.id)
+                            selectedFolderForMenu = null
+                        }
+                    )
+                }
 
                 ListItem(
                     headlineContent = {
@@ -1467,6 +1677,9 @@ fun LibraryScreen(
                 }
 
                 availableFolders.forEach { targetFolder ->
+                    val targetCover = remember(targetFolder.localCoverPath) {
+                        com.alananasss.kittytune.data.local.FolderCovers.existingFile(targetFolder.localCoverPath)
+                    }
                     ListItem(
                         headlineContent = { Text(targetFolder.name) },
                         leadingContent = {
@@ -1477,11 +1690,20 @@ fun LibraryScreen(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    Icons.Rounded.Folder,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                if (targetCover != null) {
+                                    AsyncImage(
+                                        model = targetCover,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         },
                         modifier = Modifier.hapticClickable {
@@ -2098,14 +2320,31 @@ fun LibraryScreen(
                                 }
                             }
                             }
-                        } else if (((libraryViewModel.isLoading && libraryViewModel.activeLibrarySource == LibrarySource.SOUNDCLOUD) || (libraryViewModel.isVkLoading && libraryViewModel.activeLibrarySource == LibrarySource.VK)) && libraryViewModel.displayedItems.isEmpty() && folderId == null) {
+                        } else if (
+                            folderId == null && (
+                                (libraryViewModel.activeLibrarySource == LibrarySource.SOUNDCLOUD &&
+                                    libraryViewModel.isLoading &&
+                                    (if (libraryViewModel.selectedFilter == LibraryFilter.UPLOADS) {
+                                        libraryViewModel.displayedUploads.isEmpty()
+                                    } else {
+                                        libraryViewModel.displayedItems.isEmpty()
+                                    })) ||
+                                (libraryViewModel.activeLibrarySource == LibrarySource.VK &&
+                                    libraryViewModel.isVkLoading &&
+                                    libraryViewModel.vkTracks.isEmpty() &&
+                                    libraryViewModel.vkPlaylists.isEmpty())
+                            )
+                        ) {
                             // Shimmer keeps the header above it so the loading state looks
                             // identical to the loaded grid (the header then scrolls with it).
                             Column(modifier = Modifier.fillMaxSize()) {
                                 if (!isInsideFolder) {
                                     libraryHeaderBlock()
                                 }
-                                LibraryShimmerGrid(isGridLayout = libraryViewModel.isGridLayout)
+                                LibraryShimmerGrid(
+                                    isGridLayout = libraryViewModel.isGridLayout,
+                                    isArtistFilter = libraryViewModel.selectedFilter == LibraryFilter.ARTISTS
+                                )
                             }
                         } else if (folderId != null && !libraryViewModel.isPreparingFolder && libraryViewModel.displayedItems.isEmpty()) {
                             EmptyFolderView()
@@ -2213,6 +2452,8 @@ fun LibraryContentGrid(
         }
     )
 
+    // What the listener hid from the library (HiddenItemsSheet brings it back).
+    val hiddenKeys = rememberHiddenLibraryKeys()
     LazyVerticalGrid(
         state = listState,
         columns = columns,
@@ -2232,7 +2473,7 @@ fun LibraryContentGrid(
         }
 
         if (viewModel.selectedFilter == LibraryFilter.UPLOADS) {
-            val sortedTracks = viewModel.displayedUploads
+            val sortedTracks = viewModel.displayedUploads.filter { "upload_track_${it.id}" !in hiddenKeys }
 
             if (sortedTracks.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "empty_uploads") {
@@ -2309,9 +2550,11 @@ fun LibraryContentGrid(
 
             item(span = { GridItemSpan(1) }, key = "downloads") {
                 Box(modifier = Modifier.animateItem()) {
+                    val batches by DownloadManager.batches.collectAsState()
                     StaticLibraryCard(
                         title = stringResource(R.string.lib_downloads),
-                        subtitle = "${stringResource(R.string.lib_playlists)} • ${stringResource(R.string.lib_downloads_subtitle)}",
+                        subtitle = if (batches.isEmpty()) "${stringResource(R.string.lib_playlists)} • ${stringResource(R.string.lib_downloads_subtitle)}"
+                        else stringResource(R.string.download_progress_library, batches.values.sumOf { it.done }, batches.values.sumOf { it.total }),
                         icon = Icons.Rounded.Folder,
                         isGrid = viewModel.isGridLayout,
                         onClick = onDownloadsClick,
@@ -2352,7 +2595,8 @@ fun LibraryContentGrid(
         }
 
         items(
-            items = viewModel.displayedItems,
+            // What the listener hid stays out of the library; HiddenItemsSheet brings it back.
+            items = viewModel.displayedItems.filter { it.key !in hiddenKeys },
             key = { item -> item.key }
         ) { item ->
             ReorderableItem(state = reorderState, key = item.key) { isDragging ->
@@ -2476,46 +2720,54 @@ fun LibraryContentGrid(
 }
 
 @Composable
-fun LibraryShimmerGrid(isGridLayout: Boolean) {
+fun LibraryShimmerGrid(isGridLayout: Boolean, isArtistFilter: Boolean = false) {
     val columns = if (isGridLayout) rememberAdaptiveGridCells(compactCount = 3, tabletTileSize = 170.dp) else GridCells.Fixed(1)
-    LazyVerticalGrid(
-        columns = columns,
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 180.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(if (isGridLayout) 16.dp else 8.dp),
-        userScrollEnabled = false
-    ) {
-        items(12) {
-            if (isGridLayout) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    ShimmerBox(
+    ShimmerHost(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = columns,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 180.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isGridLayout) 16.dp else 8.dp),
+            userScrollEnabled = false
+        ) {
+            items(12) { idx ->
+                if (isGridLayout) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = if (isArtistFilter) Alignment.CenterHorizontally else Alignment.Start
+                    ) {
+                        ShimmerBox(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f),
+                            shape = if (isArtistFilter) CircleShape else RoundedCornerShape(8.dp)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        ShimmerLine(modifier = Modifier.fillMaxWidth(shimmerCardTitleFraction(idx)).height(13.dp))
+                        Spacer(Modifier.height(4.dp))
+                        ShimmerLine(modifier = Modifier.fillMaxWidth(shimmerCardSubtitleFraction(idx)).height(11.dp))
+                    }
+                } else {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(6.dp))
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    ShimmerLine(modifier = Modifier.fillMaxWidth(0.85f).height(13.dp))
-                    Spacer(Modifier.height(4.dp))
-                    ShimmerLine(modifier = Modifier.fillMaxWidth(0.6f).height(11.dp))
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ShimmerBox(
-                        modifier = Modifier
-                            .size(64.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                    )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        ShimmerLine(modifier = Modifier.fillMaxWidth(0.65f).height(15.dp))
-                        Spacer(modifier = Modifier.height(6.dp))
-                        ShimmerLine(modifier = Modifier.fillMaxWidth(0.45f).height(12.dp))
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ShimmerBox(
+                            modifier = Modifier.size(if (isArtistFilter) 64.dp else 56.dp),
+                            shape = if (isArtistFilter) CircleShape else RoundedCornerShape(8.dp)
+                        )
+                        Spacer(modifier = Modifier.width(if (isArtistFilter) 14.dp else 16.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ShimmerLine(modifier = Modifier.fillMaxWidth(shimmerTitleFraction(idx)).height(15.dp))
+                            ShimmerLine(modifier = Modifier.fillMaxWidth(shimmerSubtitleFraction(idx)).height(12.dp))
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        ShimmerCircle(size = 20.dp)
                     }
                 }
             }
@@ -2621,6 +2873,8 @@ fun SearchBarHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(end = 6.dp)
             ) {
+                // There only while something is hidden; opens the list of what is.
+                HiddenItemsButton()
                 LibrarySourceSelector(
                     selectedSource = activeSource,
                     onSelect = onSourceSelect
@@ -3399,6 +3653,9 @@ fun FolderLibraryCard(
     val finalSubtitle =
         if (plCount == 0 && fCount == 0) stringResource(R.string.lib_folder_empty) else if (fCount > 0) "$plText, $fText" else plText
     val showPin = folderItem.isPinned && !isInsideFolder
+    val coverFile = remember(folderItem.folder.localCoverPath) {
+        com.alananasss.kittytune.data.local.FolderCovers.existingFile(folderItem.folder.localCoverPath)
+    }
 
     if (isGrid) {
         Column(
@@ -3417,12 +3674,21 @@ fun FolderLibraryCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Folder,
-                    contentDescription = null,
-                    modifier = Modifier.size(36.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (coverFile != null) {
+                    AsyncImage(
+                        model = coverFile,
+                        contentDescription = folderItem.folder.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(36.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
 
@@ -3474,12 +3740,21 @@ fun FolderLibraryCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Folder,
-                    contentDescription = null,
-                    modifier = Modifier.size(28.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (coverFile != null) {
+                    AsyncImage(
+                        model = coverFile,
+                        contentDescription = folderItem.folder.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(28.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -3530,10 +3805,21 @@ fun DynamicPlaylistCard(
     val isYoutubeRadioShortcut = playlist.permalinkUrl?.startsWith("yt_radio:") == true
     val isSpotifyRadioShortcut = playlist.permalinkUrl?.startsWith("spotify_radio:") == true
     val isRadioShortcut = isYoutubeRadioShortcut || isSpotifyRadioShortcut
-    val typePrefix = if (isRadioShortcut) stringResource(R.string.radio) else stringResource(R.string.lib_playlists)
+    val typePrefix = when {
+        isRadioShortcut -> stringResource(R.string.radio)
+        playlist.isRealAlbum -> stringResource(R.string.release_kind_album)
+        else -> stringResource(R.string.search_kind_playlist)
+    }
+    val trackCountText = playlist.trackCount?.takeIf { it > 0 }?.let {
+        pluralStringResource(R.plurals.playlist_num_tracks, it, it)
+    }
     val authorText = playlist.user?.username ?: stringResource(R.string.me_artist)
     val radioPlatform = if (isSpotifyRadioShortcut) "Spotify" else "YouTube"
-    val finalSubtitle = if (isRadioShortcut) "$typePrefix • $radioPlatform" else "$typePrefix • $authorText"
+    val finalSubtitle = if (isRadioShortcut) {
+        "$typePrefix • $radioPlatform"
+    } else {
+        "$typePrefix • ${trackCountText ?: authorText}"
+    }
     val showPin = isPinned && !isInsideFolder
 
     // Album release date: real albums carry their date under the author, in the

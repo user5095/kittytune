@@ -56,15 +56,18 @@ fun LyricsEnhancedView(
     viewModel: PlayerViewModel,
     modifier: Modifier = Modifier,
     textColorOverride: Color? = null,
+    fontSizeOverride: Float? = null,
     isFullScreen: Boolean = false,
     isSidebar: Boolean = false,
+    linesOverride: List<LyricLine>? = null,
+    trackKeyOverride: Any? = null,
     onLineClick: ((Long) -> Unit)? = null
 ) {
-    val rawLines = viewModel.lyricsLines
+    val rawLines = linesOverride ?: viewModel.lyricsLines
     val isSynced = rawLines.any { it.endTime > 0 }
     val isWordSyncedFormat = viewModel.wordSyncEnabledFor(isFullScreen, isSidebar) && rawLines.any { it.words.isNotEmpty() }
     val lyricsClick = true
-    val lyricsTextSize = viewModel.fontSizeFor(isFullScreen, isSidebar)
+    val lyricsTextSize = fontSizeOverride ?: viewModel.fontSizeFor(isFullScreen, isSidebar)
     val lyricsLineBlur = viewModel.lineBlurFor(isFullScreen, isSidebar)
     val textColor = textColorOverride ?: Color.White
 
@@ -80,8 +83,9 @@ fun LyricsEnhancedView(
         }
     }
 
-    val lyricsSessionKey = remember(viewModel.uiCurrentTrack?.id, rawLines.size) {
-        "${viewModel.uiCurrentTrack?.id ?: 0L}_${rawLines.size}"
+    val effectiveTrackKey = trackKeyOverride ?: viewModel.uiCurrentTrack?.id
+    val lyricsSessionKey = remember(effectiveTrackKey, rawLines.size) {
+        "${effectiveTrackKey ?: 0L}_${rawLines.size}"
     }
 
     val isDuetEnabled = viewModel.isDuetActiveForTrack(viewModel.uiCurrentTrack, isFullScreen, isSidebar)
@@ -95,7 +99,8 @@ fun LyricsEnhancedView(
     val revealWords = viewModel.revealWordsFor(isFullScreen, isSidebar) && !sweepSelected
     val syncedLyrics = remember(
         viewModel.lyricsRevision,
-        rawLines.size,
+        // The lines themselves: translations arrive later, and must not count as new lyrics.
+        rawLines.toList(),
         isWordSyncedFormat,
         isDuetEnabled,
         userAlignment,
@@ -232,6 +237,7 @@ fun LyricsEnhancedView(
         )
         val accompanimentTextStyle = MaterialTheme.typography.titleLarge.copy(
             fontSize = (effectiveFontSize * 0.82f).sp,
+            fontWeight = FontWeight.Bold,
             fontFamily = lyricsFontFamily
         )
         val phoneticTextStyle = MaterialTheme.typography.bodyMedium.copy(
@@ -291,6 +297,7 @@ fun LyricsEnhancedView(
                         showTranslation = showTranslations,
                         showPhonetic = showPhonetics,
                         offset = lyricsViewportOffset,
+                        startsAtTop = isSidebar,
                         keepAliveZone = if (isCompact) 36.dp else 72.dp,
                         isScrubbing = viewModel.isScrubbing,
                         lrcBounceEnabled = lrcBounceEnabled,

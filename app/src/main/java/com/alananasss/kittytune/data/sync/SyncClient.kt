@@ -44,7 +44,12 @@ object SyncClient {
 
     /** What came of an exchange, in a form the settings screen can show without interpreting. */
     sealed interface Result {
-        data class Success(val peerName: String, val received: Int, val sent: Int) : Result
+        data class Success(
+            val peerName: String,
+            val received: Int,
+            val sent: Int,
+            val receivedPageSize: Int = received,
+        ) : Result
 
         /** Reached, and it refused us: the secret is wrong, or it was regenerated on that device. */
         data object Unauthorized : Result
@@ -53,6 +58,7 @@ object SyncClient {
     }
 
     suspend fun pair(peer: PairingPayload): Result {
+        try { SyncLog.beginPairedSession() } catch (e: Exception) { return Result.Failed("Cannot resume sync: ${e.message}") }
         val wasRunning = SyncService.isRunning
         try {
             // The first exchange needs our callback to give the other device our pairing details.
@@ -61,6 +67,10 @@ object SyncClient {
             if (result is Result.Success) {
                 SyncService.isListenerEnabled = true
                 SyncScheduler.start()
+                if (result.receivedPageSize >= SyncMerge.MAX_EVENTS_PER_EXCHANGE ||
+                    result.sent >= SyncMerge.MAX_EVENTS_PER_EXCHANGE) {
+                    SyncScheduler.requestCatchUp("initial pairing backlog")
+                }
             }
             return result
         } finally {
@@ -75,9 +85,10 @@ object SyncClient {
      *   here is a normal outcome of two devices being on different networks.
      */
     suspend fun exchange(rawPeer: PairingPayload): Result = withContext(Dispatchers.IO) {
+        if (SyncLog.sessionPaused) return@withContext Result.Failed("Pair this account again to resume synchronization")
         val peer = rawPeer.normalized()
         val (marks, events) = try {
-            SyncLog.marks() to SyncLog.eventsToSend(SyncLog.peerMarks(peer.deviceId), peer.deviceId)
+            SyncLog.marks() to SyncLog.eventsToSend(SyncLog.peerMarks(peer.deviceId), peer.deviceId, SyncLog.peerRanges(peer.deviceId))
         } catch (failure: IOException) {
             return@withContext Result.Failed(describe(failure, peer))
         }
@@ -85,6 +96,7 @@ object SyncClient {
             deviceId = SyncLog.deviceId,
             deviceName = SyncLog.deviceName,
             marks = marks,
+            ranges = SyncLog.ranges(),
             events = events,
             // Only when we are actually reachable. Handing over an address that answers nothing would
             // have the peer retrying it for ever instead of waiting to be called.
@@ -157,6 +169,7 @@ object SyncClient {
                 // What it reported already accounts for what we just sent, so the next exchange
                 // starts from there instead of from the beginning of the log.
                 SyncLog.setPeerMarks(reply.deviceId, reply.marks)
+                SyncLog.setPeerRanges(reply.deviceId, reply.ranges)
 
                 // The address that just worked, and the secret we used, are now what we know about it.
                 SyncPeers.remember(
@@ -176,6 +189,7 @@ object SyncClient {
                     peerName = reply.deviceName.ifBlank { peer.deviceName },
                     received = applied.size,
                     sent = outgoing.events.size,
+                    receivedPageSize = reply.events.size,
                 )
             }
         } catch (cancelled: CancellationException) {

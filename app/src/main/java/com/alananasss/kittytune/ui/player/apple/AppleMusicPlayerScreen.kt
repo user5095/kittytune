@@ -349,7 +349,11 @@ fun AppleMusicPlayerScreen(
     val fadeUiEnabled by prefs.getAnimatedCoversFadeUiFlow().collectAsState(
         initial = prefs.getAnimatedCoversFadeUiEnabled()
     )
-    val backdropCanvasUrl = if (fadeUiEnabled) canvasUrl else null
+    val musicVideo = com.alananasss.kittytune.ui.player.cover.rememberMusicVideo(
+        viewModel,
+        covered = viewModel.showLyricsSheet || viewModel.showNightScreen,
+    )
+    val backdropCanvasUrl = if (fadeUiEnabled && !musicVideo.isShowing) canvasUrl else null
 
     // Track clipping (ClipWindow): progress is counted in "shown" milliseconds
     val clip = viewModel.uiClipWindow
@@ -427,6 +431,7 @@ fun AppleMusicPlayerScreen(
             isPlaying = viewModel.uiIsPlaying,
             modifier = Modifier.fillMaxSize()
         )
+        com.alananasss.kittytune.ui.player.cover.MusicVideoBackground(musicVideo, viewModel)
 
         if (isTabletLandscape) {
             // =================================================================
@@ -1405,6 +1410,7 @@ private fun AppleTimestampsRow(
     ) {
         Text(
             text = makeTimeString(currentPos),
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
             color = Color.White.copy(alpha = 0.78f),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium
@@ -1412,6 +1418,7 @@ private fun AppleTimestampsRow(
         CodecBadge(viewModel = viewModel, textColor = Color.White)
         Text(
             text = makeTimeString(duration),
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
             color = Color.White.copy(alpha = 0.78f),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium
@@ -2459,6 +2466,7 @@ private fun AppleTabletProgressSection(
         ) {
             Text(
                 text = makeTimeString((activeFraction * totalDuration).toLong()),
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                 color = Color.White.copy(alpha = 0.78f),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium
@@ -2467,6 +2475,7 @@ private fun AppleTabletProgressSection(
                 text = "-" + makeTimeString(
                     (totalDuration - (activeFraction * totalDuration).toLong()).coerceAtLeast(0L)
                 ),
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                 color = Color.White.copy(alpha = 0.78f),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium

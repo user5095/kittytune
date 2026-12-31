@@ -100,7 +100,7 @@ class PlaybackService : MediaLibraryService() {
         super.onCreate()
         prefs = PlayerPreferences(this)
         MusicManager.init(this)
-        LikeRepository.init(this)
+        LikeRepository.preload(this)
         SocialProofRepository.init(this)
         HistoryRepository.init(this)
         com.alananasss.kittytune.data.RecognitionHistoryRepository.init(this)
@@ -399,8 +399,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun handleLikeToggle() {
         val track = MusicManager.currentTrack ?: return
-        if (LikeRepository.isTrackLiked(track.id)) LikeRepository.removeLike(track.id)
-        else LikeRepository.addLike(track)
+        serviceScope.launch { LikeRepository.toggleFromService(this@PlaybackService, track) }
     }
 
     private fun requestUpdate(delayed: Boolean = true) {
@@ -589,6 +588,10 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // The alarm's screen closes itself once it is answered, which is not the app being closed: "stop and keep
+        // listening" would end there. Nor does closing the app silence an alarm.
+        if (com.alananasss.kittytune.data.alarm.AlarmCenter.ringing.value != null) return
+        if (rootIntent?.component?.className == com.alananasss.kittytune.ui.alarm.AlarmActivity::class.java.name) return
         // Clearing the phone's task must not end the session controlling another renderer.
         if (ConnectManager.selectedDevice.value != null) return
         if (prefs.getStopOnTaskClear()) {
@@ -683,7 +686,7 @@ class PlaybackService : MediaLibraryService() {
 
                 var lines = MusicManager.currentLyricsFlow.value
                 if (lines.isEmpty()) {
-                    val cached = LyricsCache.get(currentTrack.id, null, null, false)
+                    val cached = LyricsCache.get(currentTrack.id, null)
                     if (cached != null && cached.found && cached.lines.isNotEmpty()) {
                         MusicManager.currentLyricsFlow.value = cached.lines
                         lines = cached.lines

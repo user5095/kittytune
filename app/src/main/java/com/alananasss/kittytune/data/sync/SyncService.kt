@@ -72,6 +72,16 @@ object SyncService {
     private var startup: CompletableDeferred<Boolean>? = null
     @Volatile
     private var server: ServerSocket? = null
+    @Volatile
+    private var pairingSheetOpen = false
+
+    internal fun beginPairingWindow() {
+        pairingSheetOpen = true
+    }
+
+    internal fun endPairingWindow() {
+        pairingSheetOpen = false
+    }
 
     /** What a device has to know to reach this one. Never logged, never sent anywhere but to a peer. */
     val pairingSecret: String
@@ -278,8 +288,14 @@ object SyncService {
                         gson.fromJson(body.decodeToString(), SyncExchange::class.java)?.normalized()
                     }.getOrNull() ?: return respond(output, 400)
 
-                    val reply = runBlocking {
-                        respondTo(request, socket.inetAddress?.hostAddress)
+                    val reply = try {
+                        runBlocking {
+                            respondTo(request, socket.inetAddress?.hostAddress)
+                        }
+                    } catch (_: IllegalStateException) {
+                        return respond(output, 403)
+                    } catch (_: Throwable) {
+                        return respond(output, 500)
                     }
                     NetLog.i("sync", "Answered ${request.deviceName.ifBlank { request.deviceId.take(8) }} at ${socket.inetAddress?.hostAddress}: ${request.events.size} in, ${reply.events.size} out")
                     respond(output, 200, gson.toJson(reply))
@@ -301,11 +317,22 @@ object SyncService {
      *   answers nothing.
      */
     suspend fun respondTo(request: SyncExchange, observedHost: String? = null): SyncExchange {
+        val pairedFromPaused = if (SyncLog.sessionPaused && pairingSheetOpen) {
+            SyncLog.beginPairedSession()
+            isListenerEnabled = true
+            true
+        } else {
+            false
+        }
         SyncApply.mergeAndApply(request.events)
+        if (pairedFromPaused) {
+            SyncScheduler.start()
+        }
         SyncPlayback.accept(request.playback)
         ConnectManager.importRelayUrl(request.relayUrl)
         ConnectManager.importInternetControl(request.internetControl)
         SyncLog.setPeerMarks(request.deviceId, request.marks)
+        SyncLog.setPeerRanges(request.deviceId, request.ranges)
 
         val callback = request.callback
         SyncPeers.remember(
@@ -324,7 +351,8 @@ object SyncService {
             deviceId = SyncLog.deviceId,
             deviceName = SyncLog.deviceName,
             marks = SyncLog.marks(),
-            events = SyncLog.eventsToSend(request.marks, request.deviceId),
+            events = SyncLog.eventsToSend(request.marks, request.deviceId, request.ranges.orEmpty()),
+            ranges = SyncLog.ranges(),
             callback = selfPairing().takeIf { isRunning },
             playback = SyncPlayback.current(),
             relayUrl = ConnectManager.relayUrl.ifBlank { null },
@@ -484,6 +512,7 @@ data class SyncExchange(
     @SerializedName("deviceName") val deviceName: String,
     @SerializedName("marks") val marks: Map<String, Long>,
     @SerializedName("events") val events: List<SyncEvent>,
+    val ranges: Map<String, List<SyncSeqRange>>? = null,
     /**
      * How to call the sender back, when it can be called.
      *

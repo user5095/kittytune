@@ -31,10 +31,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
@@ -43,8 +49,11 @@ import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.SlowMotionVideo
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -52,8 +61,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import com.alananasss.kittytune.ui.player.slider.PlayerSlider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -67,6 +79,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.TextButton
@@ -129,15 +142,35 @@ import java.util.Locale
  * tap one to watch, pausing the background music, with easy dismiss, fullscreen, and video controls.
  */
 @Composable
-fun ArtistClipsSection(artistName: String, playerViewModel: PlayerViewModel) {
-    val clips by produceState(initialValue = emptyList<Clip>(), artistName) {
+fun ArtistClipsSection(
+    artistName: String,
+    playerViewModel: PlayerViewModel,
+    owner: com.alananasss.kittytune.domain.User? = null,
+    profileViewModel: ProfileViewModel? = null,
+    onSeeAll: (() -> Unit)? = null,
+) {
+    val found by produceState(initialValue = emptyList<Clip>(), artistName) {
         value = ArtistClips.clipsFor(artistName)
+    }
+    // The videos are found by name. On the page of a SoundCloud account that may only share its name with the
+    // artist (not verified, and no streaming profile confirmed by its songs, see ArtistReach.profileFor), only
+    // videos of its own songs are kept.
+    val ownTitles = remember(profileViewModel?.popularTracks?.size, profileViewModel?.allTracks?.size, owner?.id) {
+        profileViewModel?.ownTrackTitles.orEmpty()
+    }
+    val trusted = owner == null || profileViewModel == null || profileViewModel.isSpotifyProfile || owner.verified
+    val confirmed = owner != null && !trusted &&
+        com.alananasss.kittytune.ui.common.rememberArtistProfileFor(owner, ownTitles, trusted = false) != null
+    val open = trusted || confirmed
+    val clips = remember(found, ownTitles, open) { if (open) found else ArtistClips.ofOwnSongs(found, ownTitles) }
+    LaunchedEffect(clips) {
+        if (clips.isNotEmpty()) ArtistClips.prefetchShelf(clips)
     }
     if (clips.isEmpty()) return
     var watching by remember { mutableStateOf<Clip?>(null) }
 
     Column(Modifier.fillMaxWidth()) {
-        SectionTitle(title = stringResource(R.string.artist_clips_title))
+        ClipsSectionHeader(title = stringResource(R.string.artist_clips_title), onSeeAll = onSeeAll.takeIf { open })
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -161,17 +194,22 @@ fun ArtistClipsSection(artistName: String, playerViewModel: PlayerViewModel) {
 fun HomeClipsShelf(
     playerViewModel: PlayerViewModel,
     clips: List<Clip> = ArtistClips.homeClips.collectAsState().value,
+    onSeeAll: (() -> Unit)? = null,
 ) {
+    val orderedClips = remember(clips) { ArtistClips.orderHomeClipsByDate(clips) }
     var watching by remember { mutableStateOf<Clip?>(null) }
-    if (clips.isEmpty()) return
+    LaunchedEffect(orderedClips) {
+        if (orderedClips.isNotEmpty()) ArtistClips.prefetchShelf(orderedClips)
+    }
+    if (orderedClips.isEmpty()) return
 
     Column(Modifier.fillMaxWidth()) {
-        SectionTitle(title = stringResource(R.string.home_clips_title))
+        ClipsSectionHeader(title = stringResource(R.string.home_clips_title), onSeeAll = onSeeAll)
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            items(clips, key = { it.url }) { clip ->
+            items(orderedClips, key = { it.url }) { clip ->
                 ClipCard(clip, onClick = hapticAction(HapticKind.UI) { watching = clip })
             }
         }
@@ -183,11 +221,131 @@ fun HomeClipsShelf(
 }
 
 @Composable
-private fun ClipCard(clip: Clip, onClick: () -> Unit) {
+private fun ClipsSectionHeader(title: String, onSeeAll: (() -> Unit)?) {
+    com.alananasss.kittytune.ui.home.ShelfHeader(
+        title = title,
+        subtitle = null,
+        icon = androidx.compose.material.icons.Icons.Rounded.SlowMotionVideo,
+        accent = com.alananasss.kittytune.ui.home.shelfAccent(1),
+        onSeeAll = onSeeAll,
+    )
+}
+
+/**
+ * Full grid of clips (opened by tapping the "Clips" heading on an artist's page or the home screen),
+ * with sort pills to switch between newest, popular, oldest, and title.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun AllClipsScreen(
+    title: String,
+    clips: List<Clip>,
+    playerViewModel: PlayerViewModel,
+    onBack: () -> Unit,
+    isLoading: Boolean = false,
+    initialSort: ArtistOrder.ClipSort = ArtistOrder.ClipSort.NEWEST,
+) {
+    var sort by rememberSaveable { mutableStateOf(initialSort) }
+    val ordered = remember(clips, sort) { ArtistOrder.sortClips(sort, clips) }
+    var watching by remember { mutableStateOf<Clip?>(null) }
+    LaunchedEffect(ordered) {
+        if (ordered.isNotEmpty()) ArtistClips.prefetchShelf(ordered)
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(title, fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.btn_back))
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { innerPadding ->
+        if (isLoading && ordered.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 160.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 160.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.padding(innerPadding).fillMaxSize(),
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "sort") {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        items(ArtistOrder.ClipSort.entries) { option ->
+                            val selected = option == sort
+                            if (selected) {
+                                Button(
+                                    onClick = hapticAction(HapticKind.UI) { sort = option },
+                                    shapes = ButtonDefaults.shapes(),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text(
+                                        stringResource(option.labelRes),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                    )
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = hapticAction(HapticKind.UI) { sort = option },
+                                    shapes = ButtonDefaults.shapes(),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text(
+                                        stringResource(option.labelRes),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                items(ordered, key = { it.url }) { clip ->
+                    ClipCard(
+                        clip = clip,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = hapticAction(HapticKind.UI) { watching = clip },
+                    )
+                }
+                if (isLoading) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "loading_more") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    watching?.let { clip ->
+        ClipPlayerDialog(clip = clip, playerViewModel = playerViewModel, onDismiss = { watching = null })
+    }
+}
+
+@Composable
+private fun ClipCard(
+    clip: Clip,
+    modifier: Modifier = Modifier.width(CLIP_CARD_WIDTH),
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
-    Column(
-        modifier = Modifier.width(CLIP_CARD_WIDTH)
-    ) {
+    Column(modifier = modifier) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -286,7 +444,7 @@ private fun ClipPlayerDialog(clip: Clip, playerViewModel: PlayerViewModel, onDis
     var videoAspectRatio by remember(clip) { mutableFloatStateOf(16f / 9f) }
 
     LaunchedEffect(clip, reload) {
-        streams = ArtistClips.streams(clip)
+        streams = ArtistClips.streams(clip, fresh = reload > 0)
         failed = ArtistClips.playbackOrder(streams, quality).isEmpty()
     }
 
@@ -322,7 +480,7 @@ private fun ClipPlayerDialog(clip: Clip, playerViewModel: PlayerViewModel, onDis
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(15_000, 50_000, 1_000, 3_000)
+                    .setBufferDurationsMs(15_000, 50_000, 250, 1_000)
                     .build()
             )
             .build()
@@ -716,6 +874,9 @@ private fun ClipControls(
 ) {
     val duration = durationMs.coerceAtLeast(1L)
     var draggedPosition by remember { mutableStateOf<Float?>(null) }
+    val context = LocalContext.current
+    val sliderStyle = remember(context) { PlayerPreferences(context).getPlayerSliderStyle() }
+    val isClipPlaying = !isPaused && !hasEnded && !isLoading
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -739,22 +900,24 @@ private fun ClipControls(
         }
         Text(
             text = formatClock(draggedPosition?.let { (it * duration).toLong() } ?: positionMs),
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = if (isFullscreen) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Slider(
+        PlayerSlider(
             value = draggedPosition ?: (positionMs.toFloat() / duration).coerceIn(0f, 1f),
             onValueChange = { draggedPosition = it },
             onValueChangeFinished = {
                 draggedPosition?.let { onSeek((it * duration).toLong()) }
                 draggedPosition = null
             },
+            sliderStyle = sliderStyle,
+            isPlaying = isClipPlaying,
             enabled = durationMs > 0,
             modifier = Modifier.weight(1f)
         )
         Text(
             text = formatClock(durationMs),
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = if (isFullscreen) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
         )
         IconButton(

@@ -50,7 +50,8 @@ import com.alananasss.kittytune.ui.common.hapticClickable
         bitmap: Bitmap?,
         username: String,
         onDismiss: () -> Unit,
-        onSave: (Bitmap) -> Unit
+        onSave: (Bitmap) -> Unit,
+        description: String = stringResource(R.string.profile_avatar_upload_desc)
     ) {
         // zoom and pan state
         var scale by remember { mutableFloatStateOf(1f) }
@@ -81,7 +82,9 @@ import com.alananasss.kittytune.ui.common.hapticClickable
                         contentColor = MaterialTheme.colorScheme.onSurface
                     ),
                     elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(24.dp),
@@ -96,7 +99,7 @@ import com.alananasss.kittytune.ui.common.hapticClickable
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = stringResource(R.string.profile_avatar_upload_desc),
+                            text = description,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -107,7 +110,7 @@ import com.alananasss.kittytune.ui.common.hapticClickable
                         // boxwithconstraints ensures the canvas has a finite size
                         BoxWithConstraints(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .weight(1f, fill = false)
                                 .aspectRatio(1f) // square aspect ratio
                                 .clip(RoundedCornerShape(12.dp))
                                 .onGloballyPositioned { coordinates ->

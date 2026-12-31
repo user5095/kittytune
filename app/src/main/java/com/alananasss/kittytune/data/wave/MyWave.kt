@@ -18,7 +18,7 @@ object MyWave {
 
     enum class WaveMode { BALANCED, FAVORITES, DISCOVER, POPULAR }
 
-    private const val BATCH_SIZE = 20
+    private const val BATCH_SIZE = 10
     private const val QUICK_SIZE = 8
 
     /** How much of a batch is the familiar (liked) side, per mode. */
@@ -31,29 +31,51 @@ object MyWave {
 
     suspend fun nextBatch(mode: WaveMode, exclude: Set<Long>, size: Int = BATCH_SIZE): List<Track> {
         val fresh = freshSongs(mode, exclude, size)
-        val familiar = familiarSongs(exclude)
+        val familiar = if (familiarShare(mode) == 0f) emptyList() else familiarSongs(exclude)
         val familiarCount = (size * familiarShare(mode)).toInt().coerceAtMost(familiar.size)
         val gap = (size - fresh.size).coerceAtLeast(0)
         val familiarUsed = familiar.shuffled().take(familiarCount + gap)
-        return interleave(fresh, familiarUsed, familiarShare(mode))
+        return WaveTaste.distinctVersions(interleave(fresh, familiarUsed, familiarShare(mode)))
     }
 
     /** A small first batch that starts fast: related tracks of two recent likes, else trending. */
     suspend fun quickBatch(mode: WaveMode, exclude: Set<Long>, size: Int = QUICK_SIZE): List<Track> = runCatching {
         val api = RetrofitClient.create(KittyTuneApp.instance)
-        val seeds = LikeRepository.likedTracks.value.shuffled().take(2)
+        val seeds = LikeRepository.likedTracks.value.randomPair()
         val related = if (seeds.isNotEmpty()) {
-            // try/catch rather than runCatching: a suspend call cannot sit inside runCatching's lambda.
-            seeds.flatMap { seed ->
-                try { api.getRelatedTracks(seed.id, limit = 30).collection } catch (e: Exception) { emptyList() }
-            }.shuffled()
+            relatedPages(seeds) { api.getRelatedTracks(it.id, limit = 30).collection }.flatten().shuffled()
         } else {
             api.getCharts(kind = "trending", genre = "soundcloud:genres:all-music", limit = size * 2)
                 .collection.mapNotNull { it.track }.shuffled()
         }
         val welcome = related.filter { it.id !in exclude && WaveFeedback.isWelcome(it) }
-        interleave(welcome, emptyList(), 0f).take(size)
-    }.getOrDefault(emptyList())
+        WaveTaste.distinctVersions(interleave(welcome, emptyList(), 0f)).take(size)
+    }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else emptyList() }
+
+    /**
+     * A wave started from given songs (an album's, a playlist's): songs related to a few of them, taken in turn so no
+     * one seed fills it, with the listener's dislikes and silenced artists left out as in any wave. Empty when none of
+     * the seeds can be asked about (their related songs come from SoundCloud).
+     */
+    suspend fun seededBatch(seeds: List<Track>, exclude: Set<Long>, size: Int = BATCH_SIZE): List<Track> {
+        val picks = seeds.filter { it.id > 0 }.shuffled().take(SEEDS_ASKED)
+        if (picks.isEmpty()) return emptyList()
+        val api = RetrofitClient.create(KittyTuneApp.instance)
+        val related = relatedPages(picks) { api.getRelatedTracks(it.id, limit = 30).collection.shuffled() }
+        val taken = LinkedHashMap<Long, Track>()
+        var round = 0
+        while (taken.size < size && related.any { it.size > round }) {
+            for (list in related) {
+                val track = list.getOrNull(round) ?: continue
+                if (track.id !in exclude && track.id !in taken && WaveFeedback.isWelcome(track)) taken[track.id] = track
+            }
+            round++
+        }
+        return WaveTaste.distinctVersions(taken.values.toList()).take(size)
+    }
+
+    /** How many of the seeds a seeded wave asks for related songs. */
+    private const val SEEDS_ASKED = 4
 
     private suspend fun freshSongs(mode: WaveMode, exclude: Set<Long>, size: Int): List<Track> {
         val mixed = MixEngine.mix(MixEngine.Recipe.MyTaste, size = size * 3)
@@ -69,16 +91,17 @@ object MyWave {
             }
         }
         var welcome = candidates.filter { it.id !in exclude && WaveFeedback.isWelcome(it) }
-        if (mode == WaveMode.POPULAR) welcome = welcome.sortedByDescending { it.playbackCount }
-        return welcome.sortedByDescending { WaveFeedback.artistScore(it).coerceAtLeast(0f) }
+        // What this listener is likely to want comes forward (their artists, genres and versions, and the mood of
+        // the session); Popular alone goes by how much a song is played.
+        return if (mode == WaveMode.POPULAR) welcome.sortedByDescending { it.playbackCount }
+        else rankWave(welcome, 0.02f) { WaveTaste.score(it, null) }.first
     }
 
     /** The liked side of a batch: the recent hundred twice as often as the rest. */
     private fun familiarSongs(exclude: Set<Long>): List<Track> {
         val likes = LikeRepository.likedTracks.value.filter { it.id !in exclude }
-        val recent = likes.take(100).shuffled()
-        val rest = likes.drop(100).shuffled()
-        return recent + recent + rest
+        // The caller shuffles the weighted pool once.
+        return likes + likes.take(100)
     }
 
     /**
@@ -149,8 +172,10 @@ object WaveFeedback {
     @Synchronized
     fun onSkipped(track: Track, listenedMs: Long, durationMs: Long) {
         val weight = when {
-            listenedMs < 10_000L || (durationMs > 0 && listenedMs < durationMs / 10) -> -1f
-            listenedMs < 30_000L || (durationMs > 0 && listenedMs < durationMs / 3) -> -0.6f
+            // A skip is mostly "not now" (WaveTaste's session takes that); it only counts against the artist a little,
+            // and adds up when it keeps happening.
+            listenedMs < 10_000L || (durationMs > 0 && listenedMs < durationMs / 10) -> -0.4f
+            listenedMs < 30_000L || (durationMs > 0 && listenedMs < durationMs / 3) -> -0.2f
             else -> 0f
         }
         if (weight != 0f) bump(track, weight)
@@ -201,11 +226,11 @@ object WaveFeedback {
     private fun artistKey(track: Track): String =
         (track.displayArtist.ifBlank { track.user?.username.orEmpty() }).trim().lowercase()
 
-    private fun loadScores(): Map<String, Float> = runCatching {
-        prefs()?.getString(KEY_ARTIST_SCORES, null)?.let {
-            gson.fromJson<Map<String, Float>>(it, object : TypeToken<Map<String, Float>>() {}.type)
-        }
-    }.getOrNull().orEmpty()
+    private val scoresCache = ParsedPreference<Map<String, Float>>(emptyMap()) {
+        gson.fromJson<Map<String, Float>>(it, object : TypeToken<Map<String, Float>>() {}.type).orEmpty()
+    }
+
+    private fun loadScores() = scoresCache.read(runCatching { prefs()?.getString(KEY_ARTIST_SCORES, null) }.getOrNull())
 
     private fun saveScores(scores: Map<String, Float>) {
         // The most recent artists are the ones the wave still plays; the stale tail is cut first.
@@ -213,10 +238,9 @@ object WaveFeedback {
         prefs()?.edit()?.putString(KEY_ARTIST_SCORES, gson.toJson(trimmed))?.apply()
     }
 
-    private fun loadBlocked(): Set<Long> = runCatching {
-        prefs()?.getString(KEY_BLOCKED_TRACKS, null)
-            ?.split(",")
-            ?.mapNotNull { it.toLongOrNull() }
-            ?.toSet()
-    }.getOrNull().orEmpty()
+    private val blockedCache = ParsedPreference<Set<Long>>(emptySet()) { raw ->
+        raw.split(",").mapNotNull { it.toLongOrNull() }.toSet()
+    }
+
+    private fun loadBlocked() = blockedCache.read(runCatching { prefs()?.getString(KEY_BLOCKED_TRACKS, null) }.getOrNull())
 }

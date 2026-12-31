@@ -10,6 +10,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Kitty pet: New Year countdown refreshed on the second (optional, falls back gracefully) -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Music alarms: on time without having to ask, over the lock screen, and set again after a reboot -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!--
       Reaching the desktop over the local network. Android 16 introduced Local Network
       Protection: without this, a connection to a 192.168.x.x address is dropped silently and
@@ -29,6 +33,7 @@
         <!-- Upload feature: read audio files from device -->
         <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
         <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+        <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     
         <!-- fix: explicitly declare automotive support is optional (hybrid app) -->
         <uses-feature android:name="android.hardware.type.automotive" android:required="false" />
@@ -87,6 +92,30 @@
                     <category android:name="android.intent.category.DEFAULT" />
                     <category android:name="android.intent.category.BROWSABLE" />
                     <data android:scheme="https" android:host="soundcloud.com" android:pathPrefix="/auth_mobile_callback" />
+                </intent-filter>
+                <!-- SoundCloud links, the hosts the official app opens (ResolveActivity): tracks,
+                     playlists and profiles, on.soundcloud.com short links and old goo.gl ones.
+                     A third-party app cannot pass autoVerify, so on Android 12+ the user allows
+                     these domains in "Open by default"; KittyTune's settings link there. -->
+                <intent-filter android:autoVerify="false">
+                    <action android:name="android.intent.action.VIEW" />
+                    <category android:name="android.intent.category.DEFAULT" />
+                    <category android:name="android.intent.category.BROWSABLE" />
+                    <data android:scheme="https" />
+                    <data android:scheme="http" />
+                    <data android:host="soundcloud.com" />
+                    <data android:host="www.soundcloud.com" />
+                    <data android:host="m.soundcloud.com" />
+                    <data android:host="on.soundcloud.com" />
+                    <data android:host="soundcloud.app.goo.gl" />
+                    <data android:host="sc.soundcloud.com" />
+                </intent-filter>
+                <!-- The official app's own scheme: soundcloud://sounds:123, soundcloud://users:5… -->
+                <intent-filter android:autoVerify="false">
+                    <action android:name="android.intent.action.VIEW" />
+                    <category android:name="android.intent.category.DEFAULT" />
+                    <category android:name="android.intent.category.BROWSABLE" />
+                    <data android:scheme="soundcloud" />
                 </intent-filter>
                 <!-- Listen Together / Live Listen Along Deep Links -->
                 <intent-filter android:autoVerify="false">
@@ -1370,6 +1399,58 @@
                     android:name="androidx.media3.session.DefaultMediaNotificationProvider.SmallIcon"
                     android:resource="@drawable/ic_notification" />
             </service>
+
+            <!-- Music alarms -->
+            <activity
+                android:name=".ui.alarm.AlarmActivity"
+                android:exported="false"
+                android:excludeFromRecents="true"
+                android:launchMode="singleInstance"
+                android:showWhenLocked="true"
+                android:taskAffinity=""
+                android:turnScreenOn="true" />
+            <service
+                android:name=".data.alarm.AlarmService"
+                android:exported="false"
+                android:foregroundServiceType="mediaPlayback" />
+            <receiver
+                android:name=".data.alarm.AlarmReceiver"
+                android:exported="false">
+                <intent-filter>
+                    <action android:name="android.intent.action.BOOT_COMPLETED" />
+                    <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                    <action android:name="android.intent.action.TIME_SET" />
+                    <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                    <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+                </intent-filter>
+            </receiver>
+
+            <!-- The same alarms between a reboot and the first unlock: see BeforeUnlock -->
+            <activity
+                android:name=".ui.alarm.LockedAlarmActivity"
+                android:directBootAware="true"
+                android:exported="false"
+                android:excludeFromRecents="true"
+                android:launchMode="singleInstance"
+                android:process=":beforeunlock"
+                android:showWhenLocked="true"
+                android:taskAffinity=""
+                android:turnScreenOn="true" />
+            <service
+                android:name=".data.alarm.LockedAlarmService"
+                android:directBootAware="true"
+                android:exported="false"
+                android:foregroundServiceType="mediaPlayback"
+                android:process=":beforeunlock" />
+            <receiver
+                android:name=".data.alarm.LockedAlarmReceiver"
+                android:directBootAware="true"
+                android:exported="false"
+                android:process=":beforeunlock">
+                <intent-filter>
+                    <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                </intent-filter>
+            </receiver>
 
             <!-- Wear OS companion playback control message listener -->
             <service

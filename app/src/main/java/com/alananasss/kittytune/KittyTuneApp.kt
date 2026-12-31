@@ -24,18 +24,44 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
 
     // The playback service and Connect session outlive the activity's task.
     private val playbackViewModels = ViewModelStore()
+    private val playerDependencies = com.alananasss.kittytune.core.ProcessInitializer()
     internal val playerViewModel: PlayerViewModel
         get() = ViewModelProvider.create(playbackViewModels, ViewModelProvider.AndroidViewModelFactory.getInstance(this))[PlayerViewModel::class]
 
     internal fun clearPlaybackViewModels() = playbackViewModels.clear()
 
+    /**
+     * Initializes the persistence stores required by [PlayerViewModel] once per process.
+     * Safe to invoke from [MainActivity] or off the main thread before Connect spins up the renderer.
+     */
+    internal fun ensurePlayerDependencies() {
+        playerDependencies.initialize {
+            com.alananasss.kittytune.data.LikeRepository.init(this)
+            com.alananasss.kittytune.data.SocialProofRepository.init(this)
+            com.alananasss.kittytune.data.VibesRepository.init(this)
+            com.alananasss.kittytune.data.DownloadManager.init(this)
+            com.alananasss.kittytune.data.HistoryRepository.init(this)
+            com.alananasss.kittytune.data.RecognitionHistoryRepository.init(this)
+            com.alananasss.kittytune.data.QueueHistoryRepository.init(this)
+            com.alananasss.kittytune.data.ListeningStatsRepository.init(this)
+            com.alananasss.kittytune.data.AchievementManager.init(this)
+            com.alananasss.kittytune.data.RepostRepository.init(this)
+        }
+    }
+
     override fun attachBaseContext(base: Context) {
-        super.attachBaseContext(LocaleUtils.updateBaseContextLocale(base))
+        super.attachBaseContext(LocaleUtils.updateBaseContextLocale(com.alananasss.kittytune.data.alarm.BeforeUnlock.storage(base)))
     }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // Only there to ring an alarm on a phone nobody has unlocked yet: nothing else can run.
+        if (com.alananasss.kittytune.data.alarm.BeforeUnlock.isThisProcess) {
+            LocaleUtils.applyAppLanguage(this)
+            com.alananasss.kittytune.data.alarm.AlarmCenter.init(this)
+            return
+        }
         com.alananasss.kittytune.audio.haptics.HapticUtil.initialize(this)
         com.alananasss.kittytune.utils.AppLogManager.init(this)
         LocaleUtils.applyAppLanguage(this)
@@ -84,6 +110,7 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
             // it was.
             com.alananasss.kittytune.data.sync.SyncService.startIfWanted()
         }
+        com.alananasss.kittytune.data.alarm.AlarmCenter.init(this)
         com.alananasss.kittytune.ui.widget.PetWidget.observeConnectIfPresent(this)
         // The journal can recover listens even with the other device disconnected or unpaired.
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -96,6 +123,11 @@ class KittyTuneApp : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .okHttpClient { com.alananasss.kittytune.data.network.ProxyManager.getOkHttpClient(this) }
             .components {
+                // A track with no cover is given a picsum address by the models, which drew a random photo from
+                // the web. It shows the app's own picture for a missing cover instead.
+                add(Mapper<String, Int> { data, _ ->
+                    if (data.startsWith("https://picsum.photos")) R.drawable.missing_artwork else null
+                })
                 add(Mapper<String, File> { data, _ ->
                     if (data.startsWith("/") && !data.startsWith("http")) File(data) else null
                 })

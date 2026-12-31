@@ -2,6 +2,8 @@ package com.alananasss.kittytune.wear
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.media.AudioManager
 import android.util.Log
 import androidx.annotation.VisibleForTesting
@@ -15,6 +17,7 @@ import com.alananasss.kittytune.wear.common.TargetDeviceInfo
 import com.alananasss.kittytune.wear.common.WearConstants
 import com.alananasss.kittytune.wear.common.WearDataMapMapper
 import com.alananasss.kittytune.wear.common.WearPlaybackState
+import com.alananasss.kittytune.wear.common.wearFrameOrder
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,13 +95,13 @@ object WearableStatePublisher {
      *
      * Every peer change republishes, not only while a desktop is the active target: the watch needs
      * the target list itself to change when a computer comes online or drops, otherwise its picker
-     * keeps offering a device that is gone.
+     * keeps offering a device that is gone. A like made on the phone republishes too, for the watch's heart.
      */
     fun startDesktopObserver(context: Context) {
         if (desktopObserverJob?.isActive == true) return
         val appContext = context.applicationContext
         desktopObserverJob = scope.launch {
-            combine(ConnectManager.peers, ConnectManager.selectedDevice) { peers, selected -> peers to selected }
+            combine(ConnectManager.peers, ConnectManager.selectedDevice, LikeRepository.likedTrackIds, ::Triple)
                 .collect { publishCurrentState(appContext, immediate = false) }
         }
     }
@@ -262,8 +265,8 @@ object WearableStatePublisher {
         } else false
 
         val prefs = appContext?.let { runCatching { PlayerPreferences(it) }.getOrNull() }
-        val shuffleEnabled = prefs?.getLastShuffleEnabled() ?: false
-        val repeatMode = when (player?.repeatMode) {
+        val shuffleEnabled = MusicManager.shuffleState?.invoke() ?: prefs?.getLastShuffleEnabled() ?: false
+        val repeatMode = MusicManager.repeatState?.invoke() ?: when (player?.repeatMode) {
             Player.REPEAT_MODE_ONE -> WearConstants.REPEAT_MODE_ONE
             Player.REPEAT_MODE_ALL -> WearConstants.REPEAT_MODE_ALL
             else -> WearConstants.REPEAT_MODE_NONE
@@ -293,11 +296,17 @@ object WearableStatePublisher {
 
     internal fun buildCurrentPlaybackState(appContext: Context?): WearPlaybackState {
         val availableTargets = buildAvailableTargets()
-        return if (desktopTargetId != null || activeTargetType == WearConstants.TARGET_TYPE_DESKTOP) {
+        val state = if (desktopTargetId != null || activeTargetType == WearConstants.TARGET_TYPE_DESKTOP) {
             buildDesktopPlaybackState(appContext, availableTargets)
         } else {
             buildPhonePlaybackState(appContext, availableTargets)
         }
+        val bootCount = appContext?.let {
+            runCatching { Settings.Global.getInt(it.contentResolver, Settings.Global.BOOT_COUNT, -1) }
+                .getOrDefault(-1)
+        } ?: -1
+        if (bootCount < 0) return state
+        return state.copy(frameOrder = wearFrameOrder(bootCount, SystemClock.elapsedRealtimeNanos() / 1_000L))
     }
 
     /**

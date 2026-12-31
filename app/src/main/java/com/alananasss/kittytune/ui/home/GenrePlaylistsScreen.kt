@@ -26,6 +26,7 @@ import com.alananasss.kittytune.ui.icons.Icon
     import androidx.compose.ui.graphics.Brush
     import androidx.compose.ui.graphics.Color
     import androidx.compose.ui.layout.ContentScale
+    import androidx.compose.ui.res.pluralStringResource
     import androidx.compose.ui.res.stringResource
     import androidx.compose.ui.text.font.FontWeight
     import androidx.compose.ui.text.style.TextOverflow
@@ -38,7 +39,8 @@ import com.alananasss.kittytune.ui.common.HapticKind
 import com.alananasss.kittytune.ui.common.hapticAction
 import com.alananasss.kittytune.ui.common.hapticClickable
     import com.alananasss.kittytune.domain.Playlist
-    import com.alananasss.kittytune.ui.common.SquareCardShimmer
+    import com.alananasss.kittytune.ui.common.CinematicCardShimmer
+    import com.alananasss.kittytune.ui.common.ShimmerHost
 
     @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
     @Composable
@@ -100,14 +102,17 @@ import com.alananasss.kittytune.ui.common.hapticClickable
             containerColor = MaterialTheme.colorScheme.background
         ) { innerPadding ->
             if (viewModel.isLoading) {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 160.dp),
-                    contentPadding = PaddingValues(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.padding(innerPadding)
-                ) {
-                    items(10) { SquareCardShimmer() }
+                ShimmerHost(Modifier.fillMaxSize().padding(innerPadding)) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 160.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 180.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        userScrollEnabled = false,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(10) { idx -> CinematicCardShimmer(index = idx) }
+                    }
                 }
             } else if (viewModel.playlists.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
@@ -221,7 +226,8 @@ import com.alananasss.kittytune.ui.common.hapticClickable
                         )
                     }
 
-                    if (playlist.trackCount != null && playlist.trackCount > 0) {
+                    val trackCount = playlist.trackCount
+                    if (trackCount != null && trackCount > 0) {
                         Spacer(modifier = Modifier.height(4.dp))
 
                         Surface(
@@ -229,7 +235,7 @@ import com.alananasss.kittytune.ui.common.hapticClickable
                             shape = RoundedCornerShape(4.dp)
                         ) {
                             Text(
-                                text = stringResource(R.string.playlist_num_tracks, playlist.trackCount),
+                                text = pluralStringResource(R.plurals.playlist_num_tracks, trackCount, trackCount),
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 color = Color.White,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -140,8 +141,8 @@ object SoundCloudTelemetryTracker {
     val privateSession: StateFlow<Boolean> = _privateSession.asStateFlow()
 
     // Disk-backed outgoing queue: one JSON event per line.
-    private val pending = ArrayDeque<String>()
-    private var queueFile: File? = null
+    @Volatile private var journal: TelemetryJournal? = null
+    private val flushMutex = kotlinx.coroutines.sync.Mutex()
     private var flushJob: Job? = null
     private var backoffMs = 0L
 
@@ -155,6 +156,7 @@ object SoundCloudTelemetryTracker {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    @Synchronized
     fun init(context: Context) {
         if (appContext != null) return
         val app = context.applicationContext
@@ -171,8 +173,15 @@ object SoundCloudTelemetryTracker {
         playerPrefs?.getCachedUserId()?.takeIf { it > 0L }?.let { currentUserId = it }
         _sentCount.value = app.getSharedPreferences("sc_telemetry_stats", Context.MODE_PRIVATE)
             .getLong("sent", 0L)
-        loadQueue(File(app.filesDir, "sc_telemetry_queue.jsonl"))
-        if (pending.isNotEmpty()) scheduleFlush(FLUSH_DELAY_MS)
+        val restored = TelemetryJournal(
+            scope, File(app.filesDir, "sc_telemetry_queue.jsonl"), MAX_QUEUE,
+            changed = { _pendingCount.value = it },
+            failed = { Log.w(TAG, "Could not update telemetry queue", it) },
+        )
+        journal = restored
+        scope.launch {
+            if (restored.batch(1).isNotEmpty()) flushSoon(FLUSH_DELAY_MS)
+        }
     }
 
     private fun prefs(): PlayerPreferences? = playerPrefs
@@ -549,6 +558,72 @@ object SoundCloudTelemetryTracker {
         "foreground"
     }
 
+    /**
+     * Tells SoundCloud that the signed-in user shared [entityUrn] under [sharingId], so the link
+     * names them when it is opened (`sharer-id/identify-sharer`). This is the official app's
+     * `share` click (UIEvent.fromSocialShare: click_category engagement, click_attributes
+     * sharing_id), sent straight away rather than queued: the user just asked for their name on
+     * the link they are about to send. It goes out whatever the listening-history settings say,
+     * because it only happens when the user turns on "show it's me" for this one link.
+     */
+    suspend fun reportShare(context: Context, entityUrn: String, sharingId: String, clickTarget: String = "clipboard"): Boolean {
+        val app = context.applicationContext
+        val tm = tokenManager ?: TokenManager(app)
+        if (tm.isGuestMode()) return false
+        val token = (runCatching { SessionManager.harvestStoredSession(app) }.getOrNull() ?: tm.getAccessToken())
+            ?.takeIf { it.isNotBlank() && it != "null" } ?: return false
+        val userId = currentUserId.takeIf { it > 0L } ?: PlayerPreferences(app).getCachedUserId()
+        if (userId <= 0L) return false
+        val now = System.currentTimeMillis()
+        val payload = linkedMapOf<String, Any>(
+            "client_id" to APP_ID,
+            "session_id" to sessionId,
+            "anonymous_id" to Config.getOrCreateSoundCloudDeviceId(app),
+            "ts" to now,
+            "connection_type" to connectionType(app),
+            "app_version" to APP_VERSION_CODE,
+            "user" to "soundcloud:users:$userId",
+            "click_category" to "engagement",
+            "page_name" to when {
+                entityUrn.startsWith("soundcloud:playlists:") -> "playlists:main"
+                entityUrn.startsWith("soundcloud:users:") -> "users:main"
+                else -> "tracks:main"
+            },
+            "click_object" to entityUrn,
+            "click_name" to "share",
+            "click_target" to clickTarget,
+            "click_attributes" to linkedMapOf("overflow_menu" to true, "sharing_id" to sharingId),
+        )
+        val event = linkedMapOf(
+            "event" to "click",
+            "version" to BOOGALOO_VERSION,
+            "event-id" to UUID.randomUUID().toString(),
+            "payload" to payload,
+        )
+        val sentAt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            .apply { timeZone = TimeZone.getTimeZone("UTC") }
+            .format(Date(now))
+        val body = com.google.gson.JsonObject().apply {
+            add("events", com.google.gson.JsonArray().apply { add(gson.toJsonTree(event)) })
+            addProperty("sent_at", sentAt)
+        }.toString()
+        val request = Request.Builder()
+            .url(TELEMETRY_URL)
+            .header("User-Agent", userAgent())
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Authorization", "OAuth $token")
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val client = httpClient ?: ProxyManager.getOkHttpClient(app)
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching { client.newCall(request).execute().use { it.isSuccessful } }
+                .getOrElse {
+                    Log.w(TAG, "Share report failed", it)
+                    false
+                }
+        }
+    }
+
     private fun userAgent(): String {
         val withDevice = prefs()?.getScTelemetryDeviceEnabled() == true
         val release = (Build.VERSION.RELEASE ?: "14").split(".").take(3)
@@ -571,38 +646,8 @@ object SoundCloudTelemetryTracker {
 
     // ---------------------------------------------------------------- queue and delivery
 
-    private fun loadQueue(file: File) {
-        queueFile = file
-        synchronized(pending) {
-            pending.clear()
-            if (file.exists()) {
-                runCatching { file.readLines().filter { it.isNotBlank() }.takeLast(MAX_QUEUE) }
-                    .getOrNull()?.let { pending.addAll(it) }
-            }
-            _pendingCount.value = pending.size
-        }
-    }
-
-    private fun persistQueue() {
-        val file = queueFile ?: return
-        val snapshot = synchronized(pending) { pending.toList() }
-        runCatching {
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(snapshot.joinToString("\n"))
-            if (!tmp.renameTo(file)) {
-                file.writeText(snapshot.joinToString("\n"))
-                tmp.delete()
-            }
-        }.onFailure { Log.w(TAG, "Could not persist telemetry queue", it) }
-    }
-
     private fun enqueue(json: String) {
-        synchronized(pending) {
-            pending.addLast(json)
-            while (pending.size > MAX_QUEUE) pending.removeFirst()
-            _pendingCount.value = pending.size
-        }
-        scope.launch { persistQueue() }
+        journal?.enqueue(json)
         flushSoon(FLUSH_DELAY_MS)
     }
 
@@ -616,7 +661,7 @@ object SoundCloudTelemetryTracker {
             flushJob?.cancel()
             flushJob = scope.launch {
                 if (delayMs > 0L) delay(delayMs)
-                flush()
+                flushMutex.withLock { flush() }
             }
         }
     }
@@ -629,14 +674,11 @@ object SoundCloudTelemetryTracker {
 
     /** Drops the events not sent yet. */
     fun clearPending() {
-        synchronized(pending) {
-            pending.clear()
-            _pendingCount.value = 0
-        }
-        scope.launch { persistQueue() }
+        journal?.clear()
     }
 
     private suspend fun flush() {
+        val storage = journal ?: return
         val ctx = appContext ?: return
         val client = httpClient ?: return
         if (prefs()?.getScTelemetryWifiOnly() == true && connectionType(ctx) != "wifi") {
@@ -645,7 +687,7 @@ object SoundCloudTelemetryTracker {
             return
         }
         while (true) {
-            val batch = synchronized(pending) { pending.take(BATCH_SIZE) }
+            val batch = storage.batch(BATCH_SIZE)
             if (batch.isEmpty()) {
                 backoffMs = 0L
                 return
@@ -659,7 +701,7 @@ object SoundCloudTelemetryTracker {
                 .apply { timeZone = TimeZone.getTimeZone("UTC") }
                 .format(Date())
             val events = com.google.gson.JsonArray()
-            batch.forEach { line -> runCatching { JsonParser.parseString(line) }.getOrNull()?.let(events::add) }
+            batch.forEach { line -> runCatching { JsonParser.parseString(line.json) }.getOrNull()?.let(events::add) }
             val body = com.google.gson.JsonObject().apply {
                 add("events", events)
                 addProperty("sent_at", sentAt)
@@ -689,11 +731,7 @@ object SoundCloudTelemetryTracker {
                 // As in the official BatchTrackingApi, a client error is final so a rejected
                 // event cannot block the queue. Unlike it, an expired token (401), a timeout and
                 // rate limiting are retried: those listens are still good once they get through.
-                synchronized(pending) {
-                    repeat(batch.size.coerceAtMost(pending.size)) { pending.removeFirst() }
-                    _pendingCount.value = pending.size
-                }
-                persistQueue()
+                storage.acknowledge(batch)
                 if (code in 200..299) {
                     _sentCount.value += batch.size
                     ctx.getSharedPreferences("sc_telemetry_stats", Context.MODE_PRIVATE)

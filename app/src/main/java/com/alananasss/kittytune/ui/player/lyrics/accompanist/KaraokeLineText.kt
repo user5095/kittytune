@@ -45,12 +45,24 @@ import com.alananasss.kittytune.ui.player.lyrics.backingVocalRuns
 import com.alananasss.kittytune.ui.player.lyrics.isRtlText
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeAlignment
 import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeLine
+import com.mocharealm.accompanist.lyrics.core.model.karaoke.KaraokeSyllable
 import kotlin.math.roundToInt
 
 private const val FixedSimpleAnimationDurationMs = 700f
 private const val MaxSimpleFloatOffsetY = 4f
 private val SimpleFloatEasing = CubicBezierEasing(0.0f, 0.0f, 0.2f, 1.0f)
 private val KaraokeLayerPaint = Paint()
+
+/**
+ * The times between which a line made of [syllables] looks different from one moment to the next: from just before
+ * its first syllable lights until its last one has finished rising into place.
+ */
+internal fun syllableDrawSpan(syllables: List<KaraokeSyllable>): IntRange {
+    if (syllables.isEmpty()) return 0..0
+    val first = syllables.minOf { it.start } - 1
+    val last = syllables.maxOf { maxOf(it.end, it.start + FixedSimpleAnimationDurationMs.toInt()) }
+    return first..last
+}
 
 // Keep the same quadratic curves as the previous renderer: dip at 0.5, swell at 0.5,
 // and the glow at full strength at 0.7. The closed forms avoid constructing an easing per word.
@@ -312,8 +324,9 @@ private fun DrawScope.drawRowText(
                 ((wordAnimInfo.wordDuration - fastCharAnimationThresholdMs * numCharsInWord) / 1000)
             val dip = (0.5 * animationIntensityBase).coerceIn(0.0, 0.5)
             val swellAmount = (0.1 * animationIntensityBase).coerceIn(0.0, 0.1)
+            val displayText = syllableLayout.displayText
 
-            syllableLayout.syllable.content.forEachIndexed { charIndex, _ ->
+            displayText.forEachIndexed { charIndex, _ ->
                 val singleCharLayoutResult =
                     charLayouts.getOrNull(charIndex) ?: return@forEachIndexed
                 val charBox = charBounds.getOrNull(charIndex) ?: return@forEachIndexed
@@ -362,7 +375,7 @@ private fun DrawScope.drawRowText(
             if (showPhonetic) {
                 syllableLayout.phoneticLayoutResult?.let { phoneticLayout ->
                     val syllableMidIndex =
-                        syllableLayout.charOffsetInWord + (syllableLayout.syllable.content.length - 1) / 2f
+                        syllableLayout.charOffsetInWord + (displayText.length - 1) / 2f
                     val syllableRatio =
                         if (numCharsInWord > 1) syllableMidIndex / (numCharsInWord - 1) else 0.5f
                     val awesomeStartTime =
@@ -527,9 +540,10 @@ internal fun KaraokeLineText(
             val scaleFactor = activeScale.coerceAtLeast(1.0f)
             val effectiveWrapWidth = availableWidthPx / scaleFactor
 
-            val textStyle = remember(normalLineTextStyle, accompanimentLineTextStyle, line is KaraokeLine.AccompanimentKaraokeLine) {
+            val isAccompanimentLine = line is KaraokeLine.AccompanimentKaraokeLine
+            val textStyle = remember(normalLineTextStyle, accompanimentLineTextStyle, isAccompanimentLine) {
                 val baseStyle =
-                    if (line is KaraokeLine.AccompanimentKaraokeLine) accompanimentLineTextStyle
+                    if (isAccompanimentLine) accompanimentLineTextStyle
                     else normalLineTextStyle
                 baseStyle.copy(textDirection = TextDirection.Content)
             }
@@ -546,14 +560,17 @@ internal fun KaraokeLineText(
                 }
             }
 
-            val initialLayouts by remember(precalculatedLayouts, textStyle, phoneticTextStyle, spaceWidth) {
+            val initialLayouts by remember(
+                precalculatedLayouts, processedSyllables, textMeasurer, textStyle, phoneticTextStyle,
+                isAccompanimentLine, spaceWidth,
+            ) {
                 derivedStateOf {
                     precalculatedLayouts ?: measureSyllablesAndDetermineAnimation(
                         syllables = processedSyllables,
                         textMeasurer = textMeasurer,
                         style = textStyle,
                         phoneticStyle = phoneticTextStyle,
-                        isAccompanimentLine = line is KaraokeLine.AccompanimentKaraokeLine,
+                        isAccompanimentLine = isAccompanimentLine,
                         spaceWidth = spaceWidth
                     )
                 }
@@ -612,8 +629,16 @@ internal fun KaraokeLineText(
                 height
             }
 
+            // Read through the span in which the line can change, so a line that is not being sung keeps its drawing:
+            // reading the clock itself redrew, and blurred again, every visible line on every frame.
+            val drawSpan = remember(line.syllables) { syllableDrawSpan(line.syllables) }
+            val drawTime = remember(currentTimeProvider, drawSpan) {
+                derivedStateOf { currentTimeProvider().coerceIn(drawSpan) }
+            }
+
             Canvas(modifier = Modifier.size(maxWidth, (totalHeight.roundToInt() + 8).toDp())) {
-                val time = currentTimeProvider()
+                // Backing vocals fade in and out on a timeline of their own.
+                val time = if (backingVocalRun != null) currentTimeProvider() else drawTime.value
                 if (backingVocalRun != null) {
                     drawBackingVocalRun(rowRenderData, backingVocalRun, time, activeColor)
                 } else if (sweep != null) {

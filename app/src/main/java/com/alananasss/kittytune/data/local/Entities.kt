@@ -52,9 +52,6 @@
         val addedAt: Long = System.currentTimeMillis()
     )
 
-    /** Query result (not a table): see DownloadDao.getPlaylistDownloadStats. */
-    data class PlaylistDownloadStat(val playlistId: Long, val downloadedCount: Int, val firstArt: String?)
-
     @Entity(tableName = "saved_artists")
     data class LocalArtist(
         @PrimaryKey val id: Long,
@@ -163,7 +160,8 @@
         val name: String,
         val parentFolderId: Long? = null,
         val isPinned: Boolean = false,
-        val createdAt: Long = System.currentTimeMillis()
+        val createdAt: Long = System.currentTimeMillis(),
+        val localCoverPath: String? = null
     )
 
     @Entity(tableName = "library_item_meta")

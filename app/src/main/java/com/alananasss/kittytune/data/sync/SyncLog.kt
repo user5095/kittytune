@@ -25,6 +25,7 @@ object SyncLog {
     private val file: File by lazy { File(KittyTuneApp.instance.filesDir, "sync_log.jsonl") }
 
     /** Payloads stay in the journal; only metadata is retained for the process lifetime. */
+    private val sequenceFloor by lazy { SyncSequenceFloor(File(file.parentFile, file.name + ".sequence")) }
     private val journal by lazy { SyncJournal(file, gson) }
     private val maxSeqByDevice = HashMap<String, Long>()
     private var receivedMarks = emptyMap<String, Long>()
@@ -37,10 +38,17 @@ object SyncLog {
      * look like it came from a device we have never met, and Android identifiers are exactly the kind
      * of thing that changes on a reinstall or a restore.
      */
-    val deviceId: String by lazy {
-        prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
-            ?: UUID.randomUUID().toString().also { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
-    }
+    @Volatile private var cachedDeviceId: String? = null
+
+    @get:Synchronized
+    val deviceId: String
+        get() {
+            cachedDeviceId?.let { return it }
+            val resolved = sessionFile.read()?.deviceId ?: prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+                ?: UUID.randomUUID().toString().also { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
+            cachedDeviceId = resolved
+            return resolved
+        }
 
     /** A name for the pairing screen, so two devices are told apart by something readable. */
     var deviceName: String
@@ -49,6 +57,48 @@ object SyncLog {
         set(value) {
             prefs.edit().putString(KEY_DEVICE_NAME, value.trim().take(64)).apply()
         }
+
+    @Volatile private var pauseRequested = false
+    private val sessionFile by lazy { SyncSessionFile(File(file.parentFile, file.name + ".session")) }
+    val sessionPaused: Boolean get() = pauseRequested || (sessionFile.read()?.paused ?: prefs.getBoolean("session_paused", false))
+
+    @Synchronized fun endAccountSession() {
+        pauseRequested = true
+        SyncLikes.discardPendingLikes()
+        SyncScheduler.stop()
+        SyncService.stop()
+        SyncService.regeneratePairingSecret()
+        sessionFile.write(SyncSessionState(deviceId, true))
+        check(prefs.edit().putBoolean("session_paused", true).commit()) { "Cannot suspend sync" }
+        SyncScheduler.stop()
+        SyncService.stop()
+        SyncPeers.forgetAll()
+        archiveSyncJournal(file)
+        // The archive remains available; reset only the live journal's in-memory index.
+        journal.clear()
+        java.nio.file.Files.deleteIfExists(File(file.parentFile, file.name + ".sequence").toPath())
+        sequenceFloor.reset()
+        maxSeqByDevice.clear()
+        receivedMarks = emptyMap()
+        val nextDeviceId = UUID.randomUUID().toString()
+        cachedDeviceId = nextDeviceId
+        val editor = prefs.edit().putString(KEY_DEVICE_ID, nextDeviceId).remove(KEY_MARKS).remove("cleared_local_seq")
+        prefs.all.keys
+            .filter { it.startsWith("peer_marks_") || it.startsWith("peer_ranges_") }
+            .forEach { editor.remove(it) }
+        check(editor.commit()) { "Cannot rotate sync session" }
+        sessionFile.write(SyncSessionState(nextDeviceId, true))
+        loaded = true
+    }
+
+    @Synchronized fun beginPairedSession() {
+        if (!sessionPaused) return
+        // Retry an interrupted logout before allowing explicit pairing to send anything.
+        endAccountSession()
+        check(prefs.edit().putBoolean("session_paused", false).commit()) { "Cannot resume sync" }
+        sessionFile.write(SyncSessionState(deviceId, false))
+        pauseRequested = false
+    }
 
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NAME = "device_name"
@@ -82,15 +132,23 @@ object SyncLog {
     }
 
     @Synchronized
+    internal fun listenIds(): List<String> { ensureLoaded(); return journal.listenIds() }
+
+    @Synchronized
+    internal fun listens(ids: List<String>): List<SyncEvent> { ensureLoaded(); return journal.listens(ids) }
+
+    @Synchronized
     fun ofKind(kind: String): List<SyncEvent> { ensureLoaded(); return journal.ofKind(kind) }
 
     @Synchronized
     fun countKinds(kinds: Set<String>): Int { ensureLoaded(); return journal.countKinds(kinds) }
 
     @Synchronized
-    fun eventsToSend(marks: Map<String, Long>, peerDeviceId: String? = null): List<SyncEvent> {
+    fun eventsToSend(marks: Map<String, Long>, peerDeviceId: String? = null, ranges: Map<String, List<SyncSeqRange>> = emptyMap()): List<SyncEvent> {
         ensureLoaded()
-        return journal.eventsToSend(marks, peerDeviceId)
+        // Filter before paging: a page of held-back likes must not crowd out listening history.
+        return journal.eventsToSend(marks, peerDeviceId, peerRanges = ranges,
+            includeFavorites = com.alananasss.kittytune.data.local.PlayerPreferences().getSyncLikesEnabled())
     }
 
     /**
@@ -100,10 +158,11 @@ object SyncLog {
      */
     @Synchronized
     fun append(kind: String, payload: Any, timestampMs: Long = System.currentTimeMillis()): SyncEvent {
+        check(!sessionPaused) { "Sync is paused until explicit pairing" }
         ensureLoaded()
         val event = SyncEvent(
             deviceId = deviceId,
-            seq = (maxSeqByDevice[deviceId] ?: 0L) + 1,
+            seq = nextSyncSequence((maxSeqByDevice[deviceId] ?: 0L), sequenceFloor.read()),
             timestampMs = timestampMs,
             kind = kind,
             payload = gson.toJson(payload),
@@ -116,9 +175,10 @@ object SyncLog {
 
     @Synchronized
     fun appendBatch(items: List<BatchItem>): List<SyncEvent> {
+        check(!sessionPaused) { "Sync is paused until explicit pairing" }
         if (items.isEmpty()) return emptyList()
         ensureLoaded()
-        var currentSeq = (maxSeqByDevice[deviceId] ?: 0L) + 1
+        var currentSeq = nextSyncSequence((maxSeqByDevice[deviceId] ?: 0L), sequenceFloor.read())
         val created = ArrayList<SyncEvent>(items.size)
         for (item in items) {
             created.add(
@@ -197,10 +257,31 @@ object SyncLog {
         }.getOrDefault(emptyMap())
     }
 
+    @Synchronized fun ranges(): Map<String, List<SyncSeqRange>> { ensureLoaded(); return journal.ranges() }
+
+    @Synchronized
+    fun peerRanges(id: String): Map<String, List<SyncSeqRange>> {
+        val raw = prefs.getString("peer_ranges_$id", null) ?: return emptyMap()
+        val type = object : com.google.gson.reflect.TypeToken<Map<String, List<SyncSeqRange>>>() {}.type
+        return runCatching { gson.fromJson<Map<String, List<SyncSeqRange>>>(raw, type) }.getOrNull().orEmpty()
+    }
+
+    @Synchronized
+    fun setPeerRanges(id: String, ranges: Map<String, List<SyncSeqRange>>?) {
+        if (id.isBlank()) return
+        prefs.edit().putString("peer_ranges_$id", gson.toJson(ranges.orEmpty())).apply()
+    }
+
     private fun keyPeerMarks(peerDeviceId: String) = "peer_marks_$peerDeviceId"
 
+    @Synchronized
+    internal fun clearListens() {
+        ensureLoaded()
+        journal.clearListens(deviceId)
+    }
+
     /**
-     * Wipes the log and everything remembered about peers. Used by "clear my statistics".
+     * Wipes the log and everything remembered about peers.
      *
      * The device's own id and name survive on purpose. An id that changed here would make every
      * event this device recorded afterwards look like it came from a stranger, and the peers would
@@ -208,13 +289,16 @@ object SyncLog {
      */
     @Synchronized
     fun clear() {
+        ensureLoaded()
+        val floor = maxOf((maxSeqByDevice[deviceId] ?: 0L), sequenceFloor.read())
+        sequenceFloor.save(floor)
         journal.clear()
         maxSeqByDevice.clear()
         receivedMarks = emptyMap()
         loaded = true
         val editor = prefs.edit()
         prefs.all.keys
-            .filter { it == KEY_MARKS || it.startsWith("peer_marks_") }
+            .filter { it == KEY_MARKS || it.startsWith("peer_marks_") || it.startsWith("peer_ranges_") }
             .forEach { editor.remove(it) }
         editor.apply()
     }

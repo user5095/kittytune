@@ -45,6 +45,12 @@ import com.zionhuang.innertube.models.YouTubeLocale
 
     class MainActivity : ComponentActivity() {
 
+        private val legacyMusicPermission = registerForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) com.alananasss.kittytune.data.PublicDownloadMigration.schedule(applicationContext)
+        }
+
         private var rawBaseContext: Context? = null
         private var startupComplete = false
         private var startupDrawGate: android.view.ViewTreeObserver.OnPreDrawListener? = null
@@ -63,7 +69,7 @@ import com.zionhuang.innertube.models.YouTubeLocale
         private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == "dynamic_theme_enabled" || key == "track_dynamic_theme_enabled" || key == "app_theme_mode" || key == "pure_black_enabled" ||
                 key == "custom_font_enabled" || key?.startsWith("font_") == true ||
-                key == "key_color" || key == "color_style" || key == "color_spec") {
+                key == "key_color" || key == "color_style" || key == "color_spec" || key?.startsWith("theme_") == true) {
                 refreshThemeState()
             }
         }
@@ -79,6 +85,9 @@ import com.zionhuang.innertube.models.YouTubeLocale
         private var colorStyleState by mutableStateOf("Expressive")
         private var colorSpecState by mutableStateOf("SPEC_2025")
         private var pixelThemeState by mutableStateOf(false)
+        private var paletteState by mutableStateOf<String?>(null)
+        private var darkSlotsState by mutableStateOf<com.alananasss.kittytune.data.theme.SlotColors>(emptyMap())
+        private var lightSlotsState by mutableStateOf<com.alananasss.kittytune.data.theme.SlotColors>(emptyMap())
 
         private val _shouldOpenSearch = MutableStateFlow(false)
         private val shouldOpenSearch = _shouldOpenSearch.asStateFlow()
@@ -135,25 +144,16 @@ import com.zionhuang.innertube.models.YouTubeLocale
                 }
             }.also { content.viewTreeObserver.addOnPreDrawListener(it) }
             lifecycleScope.launch {
-                // Keep parsing and any wait for prewarming off Main. Nothing writable is
-                // displayed before likes are ready, so a late load cannot erase user actions.
+                // Keep parsing and DB store setup off Main so early Connect commands and the first
+                // UI frame share one initialized persistence graph without double-loading stores.
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    LikeRepository.init(applicationContext)
+                    KittyTuneApp.instance.ensurePlayerDependencies()
                 }
                 completeStartup(savedInstanceState)
             }
         }
 
         private fun completeStartup(savedInstanceState: Bundle?) {
-            com.alananasss.kittytune.data.SocialProofRepository.init(applicationContext)
-            com.alananasss.kittytune.data.VibesRepository.init(applicationContext)
-            DownloadManager.init(applicationContext)
-            HistoryRepository.init(applicationContext)
-            com.alananasss.kittytune.data.RecognitionHistoryRepository.init(applicationContext)
-            com.alananasss.kittytune.data.QueueHistoryRepository.init(applicationContext)
-            ListeningStatsRepository.init(applicationContext)
-            AchievementManager.init(applicationContext)
-            RepostRepository.init(applicationContext)
             AchievementManager.resetSessionAchievements()
             com.alananasss.kittytune.data.SoundCloudLikesPlaylist.start(applicationContext, lifecycleScope)
 
@@ -171,6 +171,12 @@ import com.zionhuang.innertube.models.YouTubeLocale
 
             _pendingTogetherCode.value = savedInstanceState?.getString("pending_together_code")
             startupComplete = true
+            if (Build.VERSION.SDK_INT < 29 &&
+                !com.alananasss.kittytune.data.PublicMusicDownloads.available(this) &&
+                !sharedPrefs.getBoolean("legacy_public_music_permission_requested", false)) {
+                sharedPrefs.edit().putBoolean("legacy_public_music_permission_requested", true).apply()
+                legacyMusicPermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
             handleIntent(startupIntent, readTogetherInvite = startupReadTogether)
             while (pendingStartupIntents.isNotEmpty()) handleIntent(pendingStartupIntents.removeFirst())
             startupIntent = null
@@ -206,8 +212,7 @@ import com.zionhuang.innertube.models.YouTubeLocale
                                         context = applicationContext,
                                         force = tokenManager.shouldRefreshAccessToken()
                                     )
-                                    // Sync likes and reposts with server
-                                    LikeRepository.setSyncing(true)
+                                    // Refresh reposts and followings on resume (both deduplicated / cooldown-gated)
                                     RepostRepository.refreshReposts()
                                     DownloadManager.refreshFollowings()
                                 }
@@ -238,6 +243,9 @@ import com.zionhuang.innertube.models.YouTubeLocale
                     colorStyle = colorStyleState,
                     colorSpec = colorSpecState,
                     pixelTheme = pixelThemeState,
+                    palette = paletteState,
+                    darkSlots = darkSlotsState,
+                    lightSlots = lightSlotsState,
                     typography = dynamicTypography
                 ) {
                     val currentHaptics = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -259,7 +267,7 @@ import com.zionhuang.innertube.models.YouTubeLocale
 
                         // Main App Content
                         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                            MainScreen(
+                            com.alananasss.kittytune.ui.theme.ProvideWallpaper { MainScreen(
                                 shouldOpenSearch = openSearchState,
                                 initialSearchQuery = initialQueryState,
                                 onSearchHandled = {
@@ -270,7 +278,7 @@ import com.zionhuang.innertube.models.YouTubeLocale
                                 onTogetherHandled = {
                                     _pendingTogetherCode.value = null
                                 }
-                            )
+                            ) }
                             com.alananasss.kittytune.ui.common.CoverViewerOverlay()
                         }
                     }
@@ -318,12 +326,27 @@ import com.zionhuang.innertube.models.YouTubeLocale
                 intent.removeExtra("open_search")
             }
 
+            if (intent.getBooleanExtra(com.alananasss.kittytune.data.alarm.AlarmCenter.EXTRA_OPEN_ALARMS, false)) {
+                KittyTuneApp.instance.playerViewModel.navigateToPlaylistId = "alarms"
+                intent.removeExtra(com.alananasss.kittytune.data.alarm.AlarmCenter.EXTRA_OPEN_ALARMS)
+            }
+
             // 2. Capture Listen Along deep links, SoundCloud OAuth callback redirects & gem imports
             val data = intent.data
             if (data != null) {
                 val togetherCode = com.alananasss.kittytune.data.together.TogetherLinks.extractCodeFromUri(data)
                 if (togetherCode != null) {
                     if (readTogetherInvite) _pendingTogetherCode.value = togetherCode
+                    return
+                }
+
+                // A SoundCloud link (track, playlist, profile, on.soundcloud.com short link, or the
+                // official app's soundcloud:// uri) opens in KittyTune through the search, which
+                // resolves it like a pasted link. Login callbacks keep their own handling below.
+                if (action == Intent.ACTION_VIEW && isSoundCloudContentLink(data)) {
+                    val link = data.toString()
+                    _initialSearchQuery.value = com.alananasss.kittytune.data.sharing.ShareLinks.appUriToUrn(link) ?: link
+                    _shouldOpenSearch.value = true
                     return
                 }
 
@@ -372,6 +395,20 @@ import com.zionhuang.innertube.models.YouTubeLocale
             }
         }
 
+        private fun isSoundCloudContentLink(data: android.net.Uri): Boolean {
+            val scheme = data.scheme?.lowercase() ?: return false
+            if (scheme == "soundcloud") {
+                return com.alananasss.kittytune.data.sharing.ShareLinks.appUriToUrn(data.toString()) != null
+            }
+            if (scheme != "https" && scheme != "http") return false
+            val host = data.host?.lowercase() ?: return false
+            if (host !in com.alananasss.kittytune.data.sharing.ShareLinks.APP_HOSTS) return false
+            val path = data.path.orEmpty()
+            if (path.startsWith("/auth_mobile_callback") || path.startsWith("/connect") || path.startsWith("/signin")) return false
+            // The bare site or a page that is not an item (soundcloud.com/, /discover) has nothing to open.
+            return host == "on.soundcloud.com" || host == "soundcloud.app.goo.gl" || path.trim('/').isNotEmpty()
+        }
+
         private fun refreshThemeState() {
             themeModeState = preferences.getThemeMode()
             dynamicColorState = preferences.getDynamicTheme()
@@ -381,6 +418,9 @@ import com.zionhuang.innertube.models.YouTubeLocale
             colorStyleState = preferences.getColorStyle()
             colorSpecState = preferences.getColorSpec()
             pixelThemeState = preferences.getPixelTheme()
+            paletteState = preferences.getThemePalette()
+            darkSlotsState = com.alananasss.kittytune.data.theme.ThemeColors.decode(preferences.getThemeColors(isDark = true))
+            lightSlotsState = com.alananasss.kittytune.data.theme.ThemeColors.decode(preferences.getThemeColors(isDark = false))
             customFontEnabledState = preferences.getCustomFontEnabled()
             fontWghtState = preferences.getFontWght()
             fontWdthState = preferences.getFontWdth()

@@ -45,7 +45,13 @@ data class Comment(
     @SerializedName("replies") val replies: List<Comment>? = null,
     val isLikedByCreator: Boolean = false,
     val creatorArtworkUrl: String? = null,
-    val creatorUsername: String? = null
+    val creatorUsername: String? = null,
+
+    /** Removed by the signed-in person, but kept in the list because others answered it. */
+    val isDeleted: Boolean = false,
+    val repliesTotal: Int = 0,
+    /** Where the next page of replies starts: null when there is none, empty for the first page. */
+    val repliesCursor: String? = null
 ) {
     val likesCount: Int
         get() {
@@ -59,7 +65,10 @@ data class Comment(
         replies: List<Comment>? = this.replies,
         isLikedByCreator: Boolean = this.isLikedByCreator,
         creatorArtworkUrl: String? = this.creatorArtworkUrl,
-        creatorUsername: String? = this.creatorUsername
+        creatorUsername: String? = this.creatorUsername,
+        isDeleted: Boolean = this.isDeleted,
+        repliesTotal: Int = this.repliesTotal,
+        repliesCursor: String? = this.repliesCursor,
     ): Comment {
         return Comment(
             id = this.id,
@@ -74,7 +83,10 @@ data class Comment(
             replies = replies,
             isLikedByCreator = isLikedByCreator,
             creatorArtworkUrl = creatorArtworkUrl,
-            creatorUsername = creatorUsername
+            creatorUsername = creatorUsername,
+            isDeleted = isDeleted,
+            repliesTotal = repliesTotal,
+            repliesCursor = repliesCursor,
         )
     }
 }
@@ -309,6 +321,20 @@ data class GraphQlCommentsVariables(
     @SerializedName("options") val options: GraphQlCommentsOptionsInput
 )
 
+data class GraphQlRepliesVariables(
+    @SerializedName("trackUrn") val trackUrn: String,
+    @SerializedName("commentUrn") val commentUrn: String,
+    @SerializedName("creatorUrn") val creatorUrn: String?,
+    @SerializedName("options") val options: GraphQlRepliesOptionsInput
+)
+
+data class GraphQlRepliesOptionsInput(
+    @SerializedName("sort") val sort: String = "DESCENDING",
+    @SerializedName("first") val first: Int = 10,
+    @SerializedName("after") val after: String? = null,
+    @SerializedName("token") val token: String? = null
+)
+
 data class GraphQlCommentsOptionsInput(
     @SerializedName("sort") val sort: String,
     @SerializedName("first") val first: Int = 25,
@@ -319,11 +345,13 @@ data class GraphQlCommentsOptionsInput(
 )
 
 data class GraphQlCommentsResponse(
-    @SerializedName("data") val data: GraphQlCommentsData? = null
+    @SerializedName("data") val data: GraphQlCommentsData? = null,
+    @SerializedName("errors") val errors: List<GraphQlError>? = null
 )
 
 data class GraphQlCommentsData(
-    @SerializedName("trackComments") val trackComments: GraphQlTrackComments? = null
+    @SerializedName("trackComments") val trackComments: GraphQlTrackComments? = null,
+    @SerializedName("trackCommentReplies") val trackCommentReplies: GraphQlTrackComments? = null
 )
 
 data class GraphQlTrackComments(
@@ -409,7 +437,9 @@ fun GraphQlApiComment.toComment(
         replies = mappedReplies,
         isLikedByCreator = isLikedByCreator,
         creatorArtworkUrl = if (isLikedByCreator) creatorArtworkUrl else null,
-        creatorUsername = if (isLikedByCreator) creatorUsername else null
+        creatorUsername = if (isLikedByCreator) creatorUsername else null,
+        repliesTotal = replies?.total?.toInt() ?: 0,
+        repliesCursor = replies?.pageInfo?.nextCursor()
     )
 }
 
@@ -438,8 +468,13 @@ data class RelatedLikersResponse(
     @SerializedName("errors") val errors: List<GraphQlError>? = null
 )
 
+data class GraphQlErrorExtensions(
+    @SerializedName("code") val code: String? = null
+)
+
 data class GraphQlError(
-    @SerializedName("message") val message: String? = null
+    @SerializedName("message") val message: String? = null,
+    @SerializedName("extensions") val extensions: GraphQlErrorExtensions? = null
 )
 
 data class RelatedLikersData(
@@ -540,7 +575,9 @@ data class GraphQlFollowsResult(
 data class GraphQlPageInfo(
     @SerializedName("endCursor") val endCursor: String? = null,
     @SerializedName("hasNextPage") val hasNextPage: Boolean = false
-)
+) {
+    fun nextCursor(): String? = endCursor?.takeIf { hasNextPage == true && it.isNotBlank() }
+}
 
 data class GraphQlFollowsItem(
     @SerializedName("user") val user: User?
@@ -763,6 +800,15 @@ private val PRESERVED_ARTIST_NAMES_WITH_COMMA = setOf(
     "kool & the gang"
 )
 
+// Compiled once: this runs for every track shown, often on the main thread, and compiling these 14
+// patterns on each call froze artist pages with hundreds of tracks.
+private val PRESERVED_ARTIST_NAME_REGEXES = PRESERVED_ARTIST_NAMES_WITH_COMMA.map {
+    Regex(Regex.escape(it), RegexOption.IGNORE_CASE)
+}
+private val ARTIST_DELIMITER_REGEX = Regex("""\s*[,;/]\s*""")
+private val ARTIST_COLLAB_REGEX = Regex("""\s+(?:&|\+|x|feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
+private val ARTIST_DASH_REGEX = Regex("""\s+[-–—]\s+""")
+
 fun deduplicateArtistString(raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isBlank()) return ""
@@ -773,8 +819,7 @@ fun deduplicateArtistString(raw: String): String {
 
     var protectedStr = trimmed
     val replacements = mutableListOf<Pair<String, String>>()
-    for (preserved in PRESERVED_ARTIST_NAMES_WITH_COMMA) {
-        val regex = Regex(Regex.escape(preserved), RegexOption.IGNORE_CASE)
+    for (regex in PRESERVED_ARTIST_NAME_REGEXES) {
         val match = regex.find(protectedStr)
         if (match != null) {
             val placeholder = "__PRESERVED_${replacements.size}__"
@@ -783,8 +828,7 @@ fun deduplicateArtistString(raw: String): String {
         }
     }
 
-    val delimiterRegex = Regex("""\s*[,;/]\s*""")
-    val parts = protectedStr.split(delimiterRegex).map { it.trim() }.filter { it.isNotBlank() }
+    val parts = protectedStr.split(ARTIST_DELIMITER_REGEX).map { it.trim() }.filter { it.isNotBlank() }
     if (parts.size > 1) {
         val distinct = parts.distinctBy { it.lowercase() }
         if (distinct.size < parts.size) {
@@ -804,8 +848,7 @@ fun deduplicateArtistString(raw: String): String {
         restoredProtected = restoredProtected.replace(ph, orig)
     }
 
-    val collabRegex = Regex("""\s+(?:&|\+|x|feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
-    val collabParts = restoredProtected.split(collabRegex).map { it.trim() }.filter { it.isNotBlank() }
+    val collabParts = restoredProtected.split(ARTIST_COLLAB_REGEX).map { it.trim() }.filter { it.isNotBlank() }
     if (collabParts.size > 1) {
         val distinctCollab = collabParts.distinctBy { it.lowercase() }
         if (distinctCollab.size == 1) {
@@ -813,8 +856,7 @@ fun deduplicateArtistString(raw: String): String {
         }
     }
 
-    val dashRegex = Regex("""\s+[-–—]\s+""")
-    val dashParts = restoredProtected.split(dashRegex).map { it.trim() }.filter { it.isNotBlank() }
+    val dashParts = restoredProtected.split(ARTIST_DASH_REGEX).map { it.trim() }.filter { it.isNotBlank() }
     if (dashParts.size > 1) {
         val distinctDash = dashParts.distinctBy { it.lowercase() }
         if (distinctDash.size == 1) {
@@ -823,6 +865,45 @@ fun deduplicateArtistString(raw: String): String {
     }
 
     return trimmed
+}
+
+/**
+ * Splits a comma-separated artist credit string into individual artist names while preserving
+ * single artists whose names legitimately contain commas (e.g. "Tyler, The Creator") and
+ * avoiding splitting a single uploader's own username.
+ */
+fun splitCreditedArtistNames(raw: String, uploaderUsername: String? = null): List<String> {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return emptyList()
+    if (PRESERVED_ARTIST_NAMES_WITH_COMMA.contains(trimmed.lowercase())) {
+        return listOf(trimmed)
+    }
+    if (!uploaderUsername.isNullOrBlank() && trimmed.equals(uploaderUsername.trim(), ignoreCase = true)) {
+        return listOf(trimmed)
+    }
+    if (!trimmed.contains(",")) return listOf(trimmed)
+
+    var protectedStr = trimmed
+    val replacements = mutableListOf<Pair<String, String>>()
+    for (regex in PRESERVED_ARTIST_NAME_REGEXES) {
+        val match = regex.find(protectedStr)
+        if (match != null) {
+            val placeholder = "__PRESERVED_${replacements.size}__"
+            replacements.add(placeholder to match.value)
+            protectedStr = protectedStr.replace(regex, placeholder)
+        }
+    }
+
+    return protectedStr.split(",")
+        .map { part ->
+            var restored = part.trim()
+            for ((ph, orig) in replacements) {
+                restored = restored.replace(ph, orig)
+            }
+            restored
+        }
+        .filter { it.isNotBlank() }
+        .distinctBy { it.lowercase() }
 }
 
 fun formatDeduplicatedArtists(
@@ -879,12 +960,16 @@ data class PlaylistLikeItem(
 data class UserPlaylistsResponse(val collection: List<Playlist>, val next_href: String?)
 data class UserCollection(val collection: List<User>, val next_href: String?)
 data class BasicTrackCollection(val collection: List<Track>, val next_href: String?)
+/** SoundCloud's app's list of a user's reposts, read only for the words they wrote with each (see getUserRepostCaptions). */
+data class MobileRepostCollection(val collection: List<MobileRepostItem> = emptyList())
+data class MobileRepostItem(@SerializedName("target_urn") val targetUrn: String? = null, val caption: String? = null)
 data class RepostCollection(val collection: List<RepostItem>, val next_href: String?)
 data class RepostItem(
     val type: String,
     @SerializedName("created_at") val createdAt: String?,
     val track: Track?,
-    val playlist: Playlist?
+    val playlist: Playlist?,
+    val caption: String? = null
 )
 
 data class StationLibraryResponse(val collection: List<StationLibraryItem>, val next_href: String?)
@@ -1015,7 +1100,8 @@ data class Playlist(
     @SerializedName("playlist_type") val playlistType: String? = null,
     @SerializedName("release_date") val releaseDate: String? = null,
     @SerializedName("likes_count") val likesCount: Int? = 0,
-    @SerializedName("duration") val durationMs: Long? = null
+    @SerializedName("duration") val durationMs: Long? = null,
+    @SerializedName("reposts_count") val repostsCount: Int? = null
 ) {
     val isRealAlbum: Boolean
         get() = isAlbum || 
@@ -1027,6 +1113,25 @@ data class Playlist(
                 playlistType?.equals("ep", ignoreCase = true) == true || 
                 playlistType?.equals("single", ignoreCase = true) == true || 
                 playlistType?.equals("compilation", ignoreCase = true) == true
+
+    /**
+     * Real artwork when this playlist has one of its own (or on a track), or null if all we have
+     * is an avatar/placeholder. Mirrors Desktop's Playlist.usableArtwork.
+     */
+    val usableArtwork: String?
+        get() {
+            artworkUrl?.takeIf { it.isNotBlank() }?.toHighResArtwork()
+                ?.takeIf { !it.contains("default_avatar") && !it.contains("picsum") }
+                ?.let { return it }
+            calculatedArtworkUrl?.takeIf { it.isNotBlank() }?.toHighResArtwork()
+                ?.takeIf { !it.contains("default_avatar") && !it.contains("picsum") }
+                ?.let { return it }
+            tracks?.firstOrNull { art ->
+                val url = art.fullResArtwork
+                url.isNotBlank() && !url.contains("default_avatar") && !url.contains("picsum")
+            }?.let { return it.fullResArtwork }
+            return null
+        }
 
     val fullResArtwork: String
         get() {
@@ -1051,6 +1156,12 @@ data class Playlist(
         }
 }
 
+data class ProfileSocialLink(
+    val title: String? = null,
+    val network: String = "other",
+    val url: String,
+)
+
 data class User(
     val id: Long,
     val username: String?,
@@ -1063,8 +1174,8 @@ data class User(
     @SerializedName("full_name", alternate = ["fullName"]) val fullName: String? = null,
     @SerializedName("followers_count", alternate = ["followersCount"]) val followersCount: Int = 0,
     @SerializedName("followings_count", alternate = ["followingsCount"]) val followingsCount: Int = 0,
-    @SerializedName("track_count", alternate = ["tracksCount", "trackCount"]) val trackCount: Int = 0,
-    @SerializedName("playlist_count", alternate = ["playlistCount", "public_playlists_count", "publicPlaylistsCount"]) val playlistCount: Int = 0,
+    @SerializedName("track_count", alternate = ["tracksCount", "trackCount", "tracks_count"]) val trackCount: Int = 0,
+    @SerializedName("playlist_count", alternate = ["playlistCount", "public_playlists_count", "publicPlaylistsCount", "playlists_count"]) val playlistCount: Int = 0,
     @SerializedName("description") val description: String? = null,
     @SerializedName("permalink_url", alternate = ["permalinkUrl"]) val permalinkUrl: String? = null,
     @SerializedName("permalink") val permalink: String? = null,
@@ -1097,7 +1208,7 @@ data class User(
     @SerializedName("public_favorites_count") private val _publicFavoritesCount: Int? = 0,
     @SerializedName("likes_count") private val _likesCount: Int? = 0,
     @SerializedName("favorites_count") private val _favoritesCount: Int? = 0,
-    @SerializedName("user_avatar_url_template", alternate = ["userAvatarUrlTemplate"]) val userAvatarUrlTemplate: String? = null,
+    @SerializedName("user_avatar_url_template", alternate = ["userAvatarUrlTemplate", "avatar_url_template"]) val userAvatarUrlTemplate: String? = null,
     @SerializedName("visual_url_template", alternate = ["visualUrlTemplate"]) val visualUrlTemplate: String? = null,
     @SerializedName("urn") val urn: String? = null
 ) {
@@ -1146,7 +1257,9 @@ data class User(
             (_favoritesCount ?: 0) > 0 -> _favoritesCount!!
             else -> 0
         }
-    val bannerUrl: String? get() = visuals?.visuals?.firstOrNull()?.visualUrl
+    val bannerUrl: String?
+        get() = visuals?.visuals?.firstOrNull()?.visualUrl?.takeIf { it.isNotBlank() }
+            ?: visualUrlTemplate?.takeIf { it.isNotBlank() }?.replace("{size}", "t2480x520")
 
     val numericId: Long
         get() {
@@ -1218,7 +1331,9 @@ data class Transcoding(
     val snipped: Boolean = false,
     val duration: Long? = null,
     /** "sq" or "hq", as the official app reports it in its audio events. */
-    val quality: String? = null
+    val quality: String? = null,
+    /** "stream" for the track itself; "snip-preview" and "story-preview" are excerpts. */
+    val type: String? = null
 )
 data class Format(val protocol: String?, @SerializedName("mime_type") val mimeType: String?)
 data class StreamUrlResponse(

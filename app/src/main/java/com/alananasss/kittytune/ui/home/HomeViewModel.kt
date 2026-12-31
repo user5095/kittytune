@@ -19,6 +19,12 @@
     import com.alananasss.kittytune.data.search.TrackVerification
     import com.alananasss.kittytune.data.search.TrackVerifier
     import com.alananasss.kittytune.data.network.RetrofitClient
+import com.alananasss.kittytune.data.network.fetchUserAlbumsPageMobile
+import com.alananasss.kittytune.data.network.getMePreferMobile
+import com.alananasss.kittytune.data.network.getPlaylistsPageMobile
+import com.alananasss.kittytune.data.network.searchAlbumsPageMobile
+import com.alananasss.kittytune.data.network.searchPlaylistsPageMobile
+import com.alananasss.kittytune.data.network.fetchTrackByIdMobile
     import com.alananasss.kittytune.domain.Playlist
     import com.alananasss.kittytune.domain.SafeTrackListAdapter
     import com.alananasss.kittytune.domain.SafePlaylistListAdapter
@@ -34,25 +40,29 @@
     import kotlinx.coroutines.Dispatchers
     import kotlinx.coroutines.flow.MutableSharedFlow
     import kotlinx.coroutines.flow.asSharedFlow
+    import kotlinx.coroutines.currentCoroutineContext
+    import kotlinx.coroutines.ensureActive
     import kotlinx.coroutines.Job
     import kotlinx.coroutines.async
     import kotlinx.coroutines.coroutineScope
     import kotlinx.coroutines.delay
     import com.alananasss.kittytune.data.DownloadManager
     import com.alananasss.kittytune.data.spotify.SpotifyRepository
-    import com.alananasss.kittytune.ui.profile.ArtistRelease
-    import com.alananasss.kittytune.ui.profile.fetchReleaseData
-    import com.alananasss.kittytune.ui.profile.loadReleaseAlbums
-    import java.time.LocalDate
-    import kotlinx.coroutines.flow.MutableStateFlow
-    import kotlinx.coroutines.flow.collectLatest
-    import kotlinx.coroutines.flow.combine
-    import kotlinx.coroutines.flow.distinctUntilChanged
-    import kotlinx.coroutines.flow.map
-    import kotlinx.coroutines.flow.update
-    import kotlinx.coroutines.flow.first
-    import kotlinx.coroutines.launch
-    import kotlinx.coroutines.withContext
+import com.alananasss.kittytune.ui.profile.ArtistRelease
+import com.alananasss.kittytune.ui.profile.forShelf
+import com.alananasss.kittytune.ui.profile.fetchReleaseData
+import com.alananasss.kittytune.ui.profile.loadReleaseAlbums
+import java.time.LocalDate
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
     import com.zionhuang.innertube.YouTube
     import com.zionhuang.innertube.models.SongItem
     import okhttp3.OkHttpClient
@@ -79,19 +89,60 @@
         val subtitle: String? = null,
         val content: List<Any>,
         val type: SectionType,
-        val id: String? = null
-    )
+        val id: String? = null,
+        /** SoundCloud's id for the section, when it is one of theirs; also what a genre chip replaces. */
+        val urn: String? = null,
+        /** How SoundCloud draws it. Null for the sections this app builds itself, drawn by [type]. */
+        val layout: HomeLayout? = null,
+        /** One per item of [content], in the same order: "Based on …", who reposted it, why it is picked. */
+        val notes: List<HomeItemNote?>? = null,
+        /** The genre chips over a content wall. */
+        val filters: List<HomeFilter>? = null,
+        val promo: HomePromo? = null,
+        /** Rows per column of a content wall, rows of a shortcut grid. */
+        val rows: Int? = null,
+        val columns: Int? = null,
+        /** The extra tile of the shortcut grid ("Your likes"). */
+        val action: HomeLink? = null,
+    ) {
+        /** Unique on one page, unlike the title: two shelves can share a name. */
+        val key: String get() = urn ?: id ?: "own:$title"
+    }
 
     enum class SectionType {
         TRACKS_ROW, ARTISTS_ROW, STATIONS_ROW, DISCOVERY_ROW, HIGHLIGHT_ROW, ARTIST_UPDATES_ROW,
         REPOSTS_ROW
     }
 
+    /** The section kinds of SoundCloud's GraphQL home ([com.alananasss.kittytune.data.sections.HomeSdui]). */
+    enum class HomeLayout { CAROUSEL, CONTENT_WALL, PAIR, SPOTLIGHT, REPOSTS, UPDATES, PROMO, SHORTCUTS, LIST_PREVIEW }
+
+    data class HomeItemNote(
+        val text: String? = null,
+        val actor: User? = null,
+        val image: String? = null,
+        val date: String? = null,
+    )
+
+    data class HomeFilter(val caption: String, val selected: Boolean, val params: String, val color: String?)
+
+    data class HomePromo(
+        val headerImage: String?,
+        val headerText: String?,
+        val description: String?,
+        val mainImage: String?,
+        val background: String?,
+        val hasMain: Boolean,
+    )
+
+    data class HomeLink(val caption: String?, val url: String?, val icon: String?)
+
     data class HomeCacheData(
         @SerializedName("user") val user: User?,
         @SerializedName("sections") val sections: List<HomeSectionCache>
     )
 
+    /** Every field past [id] is nullable: Gson leaves what an older cache lacks as null, whatever Kotlin says. */
     data class HomeSectionCache(
         @SerializedName("title") val title: String,
         @SerializedName("subtitle") val subtitle: String?,
@@ -100,7 +151,17 @@
         @SerializedName("playlists") @JsonAdapter(SafePlaylistListAdapter::class) val playlists: List<Playlist> = emptyList(),
         @SerializedName("users") @JsonAdapter(SafeUserListAdapter::class) val users: List<User> = emptyList(),
         @SerializedName("reposts") val reposts: List<com.alananasss.kittytune.domain.CaptionedRepostItem> = emptyList(),
-        @SerializedName("id") val id: String? = null
+        @SerializedName("id") val id: String? = null,
+        @SerializedName("urn") val urn: String? = null,
+        @SerializedName("layout") val layout: HomeLayout? = null,
+        @SerializedName("notes") val notes: List<HomeItemNote?>? = null,
+        @SerializedName("filters") val filters: List<HomeFilter>? = null,
+        @SerializedName("promo") val promo: HomePromo? = null,
+        @SerializedName("rows") val rows: Int? = null,
+        @SerializedName("columns") val columns: Int? = null,
+        @SerializedName("action") val action: HomeLink? = null,
+        /** The content's kinds in order ("TPU…"), so a mixed shelf comes back in its own order. */
+        @SerializedName("order") val order: String? = null,
     )
 
     enum class SearchFilter {
@@ -141,6 +202,11 @@
         internal var artistReleases by mutableStateOf<List<ArtistRelease>>(emptyList())
             private set
         private val releaseRefresh = MutableStateFlow(0)
+        private val streamReleasesSignal = MutableSharedFlow<List<com.alananasss.kittytune.domain.StreamItem>>(extraBufferCapacity = 4)
+        private val releasesMutex = kotlinx.coroutines.sync.Mutex()
+        private val releasesByTarget = mutableMapOf<String, ArtistReleasesCache.Entry>()
+        @Volatile
+        private var currentSoundCloudArtistIds: Set<Long> = emptySet()
         val historyFlow = HistoryRepository.getHistory()
 
         var isSearching by mutableStateOf(false)
@@ -165,6 +231,7 @@
 
         val searchResultsTracks = mutableStateListOf<Track>()
         val searchResultsArtists = mutableStateListOf<User>()
+        val searchResultsAlbums = mutableStateListOf<Playlist>()
         val searchResultsPlaylists = mutableStateListOf<Playlist>()
         val searchResultsYoutube = mutableStateListOf<Track>()
         val searchResultsYoutubeAlbums = mutableStateListOf<Playlist>()
@@ -174,6 +241,7 @@
         val searchResultsSpotifyAlbums = mutableStateListOf<com.alananasss.kittytune.data.spotify.SpotifyAlbum>()
         val searchResultsSpotifyPlaylists = mutableStateListOf<com.alananasss.kittytune.data.spotify.SpotifyPlaylist>()
         val searchResultsSpotifyArtists = mutableStateListOf<com.alananasss.kittytune.data.spotify.SpotifyArtist>()
+        val searchResultsSpotifyTopUris = mutableStateListOf<String>()
         val searchResultsVk = mutableStateListOf<Track>()
 
         val searchResultsDeezerTracks = mutableStateListOf<Track>()
@@ -193,6 +261,7 @@
 
         private var tracksNextUrl: String? = null
         private var artistsNextUrl: String? = null
+        private var albumsNextUrl: String? = null
         private var playlistsNextUrl: String? = null
         private var vkSearchFetchedCount = 0
         var isSearchLoadingMore by mutableStateOf(false)
@@ -217,6 +286,9 @@
         var trackVerificationStatus by mutableStateOf(TrackVerification.Status.IDLE)
             private set
 
+        /** The last YouTube search failed (refused, offline...): not the same thing as finding nothing. */
+        var youtubeSearchFailed by mutableStateOf(false)
+            private set
         var searchCorrectedQuery by mutableStateOf<String?>(null)
         val recentSearches = mutableStateListOf<String>()
         val recentVisits = com.alananasss.kittytune.data.search.RecentVisits.visits
@@ -250,6 +322,10 @@
         fun noteOpenedArtist(user: User) {
             if (playerPrefs.getPauseSearchHistory()) return
             com.alananasss.kittytune.data.search.SearchPicks.record(searchQuery, user.id)
+            com.alananasss.kittytune.data.search.SearchPicks.recordKey(
+                searchQuery,
+                com.alananasss.kittytune.domain.TopResultRanker.pickKeyForArtist(user),
+            )
             noteOpened(
                 com.alananasss.kittytune.data.search.RecentVisits.Visit(
                     kind = com.alananasss.kittytune.data.search.RecentVisits.Kind.ARTIST,
@@ -266,6 +342,12 @@
         }
 
         fun noteOpenedTrack(track: Track) {
+            if (!playerPrefs.getPauseSearchHistory()) {
+                com.alananasss.kittytune.data.search.SearchPicks.recordKey(
+                    searchQuery,
+                    com.alananasss.kittytune.domain.TopResultRanker.pickKeyForTrack(track),
+                )
+            }
             noteOpened(
                 com.alananasss.kittytune.data.search.RecentVisits.Visit(
                     kind = com.alananasss.kittytune.data.search.RecentVisits.Kind.TRACK,
@@ -282,6 +364,12 @@
         }
 
         fun noteOpenedPlaylist(playlist: Playlist, destination: String) {
+            if (!playerPrefs.getPauseSearchHistory()) {
+                com.alananasss.kittytune.data.search.SearchPicks.recordKey(
+                    searchQuery,
+                    com.alananasss.kittytune.domain.TopResultRanker.pickKeyForPlaylist(playlist),
+                )
+            }
             noteOpened(
                 com.alananasss.kittytune.data.search.RecentVisits.Visit(
                     kind = com.alananasss.kittytune.data.search.RecentVisits.Kind.PLAYLIST,
@@ -299,6 +387,7 @@
 
         fun runRecentSearch(query: String) {
             searchQuery = query
+            searchPageJob?.cancel()
             searchJob?.cancel()
             searchJob = viewModelScope.launch { performSearch(query) }
         }
@@ -365,6 +454,7 @@
             }
 
         init {
+            ArtistReleasesCache.init(application)
             observeArtistReleases()
             viewModelScope.launch {
                 playerPrefs.verifiedFilterEnabledFlow().collect { enabled ->
@@ -378,7 +468,8 @@
                         verifiedOnly = true
                     }
                     if (changed && searchQuery.isNotBlank()) {
-                        searchJob?.cancel()
+                        searchPageJob?.cancel()
+            searchJob?.cancel()
                         searchJob = viewModelScope.launch { performSearch(searchQuery) }
                     }
                 }
@@ -439,6 +530,7 @@
 
         fun onSearchQueryChanged(query: String) {
             searchQuery = query
+            searchPageJob?.cancel()
             searchJob?.cancel()
 
             val trimmed = query.trim()
@@ -449,7 +541,8 @@
                 return
             }
 
-            val isSoundCloudUrl = trimmed.contains("soundcloud.com") || trimmed.startsWith("soundcloud:")
+            val isSoundCloudUrl = trimmed.contains("soundcloud.com") || trimmed.startsWith("soundcloud:") ||
+                com.alananasss.kittytune.data.sharing.ShareLinks.isSoundCloudLink(trimmed)
             val isSpotifyUrl = trimmed.contains("open.spotify.com") || trimmed.contains("spotify.link") ||
                     trimmed.startsWith("spotify:") || trimmed.startsWith("spotify_") || trimmed.startsWith("station_spotify:")
             val isYoutubeUrl = trimmed.contains("youtube.com") || trimmed.contains("youtu.be") || trimmed.startsWith("yt_radio:")
@@ -475,7 +568,7 @@
             }
         }
 
-        fun refreshData() {
+        fun refreshData(forceReleases: Boolean = false) {
             if (isRefreshing) return
 
             // Network check before loading
@@ -495,7 +588,7 @@
 
             isOfflineMode = false
 
-            releaseRefresh.update { it + 1 }
+            if (forceReleases) releaseRefresh.update { it + 1 }
             viewModelScope.launch {
                 isRefreshing = true
                 val token = tokenManager.getAccessToken()
@@ -522,10 +615,15 @@
             clearSearchResults()
             viewModelScope.launch {
                 try {
-                    var processedUrl = url
-                    if (url.contains("on.soundcloud.com")) {
+                    // on.soundcloud.com and the old soundcloud.app.goo.gl links stand for a long link,
+                    // expanded through shrinklink like the official app's LinkResolver.
+                    var processedUrl = com.alananasss.kittytune.data.sharing.ShareLinks.expand(url)
+                    if (processedUrl == url && url.contains("on.soundcloud.com")) {
                         processedUrl = unshortenUrl(url)
                     }
+                    // m.soundcloud.com and www. pages are the same items as soundcloud.com.
+                    processedUrl = processedUrl.replace(Regex("""^(https?://)(m\.|www\.)soundcloud\.com""", RegexOption.IGNORE_CASE), "$1soundcloud.com")
+                    val sharedUrl = processedUrl
                     val decodedUrl = try { URLDecoder.decode(processedUrl, "UTF-8") } catch (e: Exception) { processedUrl }
                     val stationTrackRegex = Regex("track-stations:(\\d+)")
                     val stationArtistRegex = Regex("artist-stations:(\\d+)")
@@ -541,33 +639,40 @@
                     }
                     scTrackUriRegex.find(decodedUrl)?.groupValues?.get(1)?.toLongOrNull()?.let { trackId ->
                         val track = withContext(Dispatchers.IO) {
-                            try { api.getTracksByIds(trackId.toString()).firstOrNull() } catch (e: Exception) { null }
+                            try { api.fetchTrackByIdMobile(trackId) } catch (e: Exception) { null }
                         }
                         if (track != null) {
                             _playTrack.emit(track); clearSearch(); isSearchLoading = false; return@launch
                         }
                     }
                     scPlaylistUriRegex.find(decodedUrl)?.groupValues?.get(1)?.let { plId ->
+                        plId.toLongOrNull()?.let { id ->
+                            com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.rememberFromUrl(id, decodedUrl)
+                        }
                         _navigateTo.emit("playlist_detail/$plId"); clearSearch(); isSearchLoading = false; return@launch
                     }
                     scUserUriRegex.find(decodedUrl)?.groupValues?.get(1)?.let { userId ->
                         _navigateTo.emit("profile/$userId"); clearSearch(); isSearchLoading = false; return@launch
                     }
 
-                    var cleanUrl = decodedUrl.substringBefore("?")
-                    if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://") && cleanUrl.contains("soundcloud.com")) {
-                        cleanUrl = "https://$cleanUrl"
-                    }
+                    val urlSecretToken = com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.extractFromUrl(decodedUrl)
+                    val cleanUrl = com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.sanitizeResolveUrl(decodedUrl)
                     val resolvedObject = api.resolveUrl(cleanUrl)
                     val kind = resolvedObject.get("kind")?.asString ?: ""
                     when (kind) {
                         "track" -> {
                             val track = gson.fromJson(resolvedObject, Track::class.java); _playTrack.emit(track); clearSearch()
+                            com.alananasss.kittytune.ui.share.SharedByNotice.announce(sharedUrl, com.alananasss.kittytune.data.sharing.ShareLinks.Kind.TRACK)
                         }
                         "playlist", "album" -> {
-                            val playlist = gson.fromJson(resolvedObject, Playlist::class.java); _navigateTo.emit("playlist_detail/${playlist.id}")
+                            com.alananasss.kittytune.ui.share.SharedByNotice.announce(sharedUrl, com.alananasss.kittytune.data.sharing.ShareLinks.Kind.PLAYLIST)
+                            val playlist = gson.fromJson(resolvedObject, Playlist::class.java)
+                            com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.remember(playlist.id, playlist.secretToken ?: urlSecretToken)
+                            com.alananasss.kittytune.data.network.PlaylistSecretTokenStore.rememberFromPlaylist(playlist)
+                            _navigateTo.emit("playlist_detail/${playlist.id}")
                         }
                         "user" -> {
+                            com.alananasss.kittytune.ui.share.SharedByNotice.announce(sharedUrl, com.alananasss.kittytune.data.sharing.ShareLinks.Kind.USER)
                             val user = gson.fromJson(resolvedObject, User::class.java); _navigateTo.emit("profile/${user.id}")
                         }
                         "system-playlist" -> {
@@ -755,7 +860,8 @@
                 playerPrefs.setLastSearchFilter(filter.name)
             }
             if (searchQuery.isNotBlank()) {
-                searchJob?.cancel()
+                searchPageJob?.cancel()
+            searchJob?.cancel()
                 searchJob = viewModelScope.launch { performSearch(searchQuery) }
             }
         }
@@ -777,7 +883,8 @@
                 trackVerificationStatus = TrackVerification.Status.IDLE
             }
             if (searchQuery.isNotBlank()) {
-                searchJob?.cancel()
+                searchPageJob?.cancel()
+            searchJob?.cancel()
                 searchJob = viewModelScope.launch { performSearch(searchQuery) }
             }
         }
@@ -886,22 +993,30 @@
             if (activeSearchSource == source) return
             activeSearchSource = source
             if (searchQuery.isNotBlank()) {
-                searchJob?.cancel()
+                searchPageJob?.cancel()
+            searchJob?.cancel()
                 searchJob = viewModelScope.launch { performSearch(searchQuery) }
             }
         }
 
+        private var searchPageJob: Job? = null
+        private var searchGeneration = 0L
+
         private fun clearSearchResults() {
-            searchResultsTracks.clear(); searchResultsArtists.clear(); searchResultsPlaylists.clear(); searchResultsYoutube.clear()
+            searchGeneration++
+            searchPageJob?.cancel()
+            searchPageJob = null
+            isSearchLoadingMore = false
+            searchResultsTracks.clear(); searchResultsArtists.clear(); searchResultsAlbums.clear(); searchResultsPlaylists.clear(); searchResultsYoutube.clear()
             searchResultsYoutubeAlbums.clear(); searchResultsYoutubePlaylists.clear(); searchResultsYoutubeArtists.clear()
-            searchResultsSpotify.clear(); searchResultsSpotifyAlbums.clear(); searchResultsSpotifyPlaylists.clear(); searchResultsSpotifyArtists.clear()
+            searchResultsSpotify.clear(); searchResultsSpotifyAlbums.clear(); searchResultsSpotifyPlaylists.clear(); searchResultsSpotifyArtists.clear(); searchResultsSpotifyTopUris.clear()
             searchResultsVk.clear()
             searchResultsDeezerTracks.clear(); searchResultsDeezerAlbums.clear(); searchResultsDeezerPlaylists.clear(); searchResultsDeezerArtists.clear()
             searchResultsTidalTracks.clear(); searchResultsTidalAlbums.clear(); searchResultsTidalPlaylists.clear(); searchResultsTidalArtists.clear()
             searchResultsQobuzTracks.clear(); searchResultsQobuzAlbums.clear(); searchResultsQobuzPlaylists.clear(); searchResultsQobuzArtists.clear()
             verifiedTrackKeys = emptySet()
             trackVerificationStatus = TrackVerification.Status.IDLE
-            tracksNextUrl = null; artistsNextUrl = null; playlistsNextUrl = null
+            tracksNextUrl = null; artistsNextUrl = null; albumsNextUrl = null; playlistsNextUrl = null
             vkSearchFetchedCount = 0
             youtubeContinuation = null
         }
@@ -909,49 +1024,57 @@
         private suspend fun performSearch(query: String) {
             isSearchLoading = true; clearSearchResults()
             searchCorrectedQuery = null
+            youtubeSearchFailed = false
             recordSearch(query)
-            val isOffline = !NetworkUtils.isInternetAvailable(getApplication())
-            if (isOffline) {
-                performOfflineSearch(query)
-                if (verifiedOnly && trackSectionVisible()) {
-                    trackVerificationStatus = TrackVerification.Status.UNAVAILABLE
-                }
-                isSearchLoading = false
-                return
-            }
             try {
-                when (activeSearchSource) {
-                    SearchSource.SOUNDCLOUD -> performSoundCloudSearch(query)
-                    SearchSource.YOUTUBE -> performYoutubeSearch(query)
-                    SearchSource.SPOTIFY -> performSpotifySearch(query)
-                    SearchSource.VK -> performVkSearch(query)
-                    SearchSource.DEEZER -> performDeezerSearch(query)
-                    SearchSource.TIDAL -> performTidalSearch(query)
-                    SearchSource.QOBUZ -> performQobuzSearch(query)
+                val isOffline = !NetworkUtils.isInternetAvailable(getApplication())
+                if (isOffline) {
+                    performOfflineSearch(query)
+                    if (verifiedOnly && trackSectionVisible()) {
+                        trackVerificationStatus = TrackVerification.Status.UNAVAILABLE
+                    }
+                    isSearchLoading = false
+                    return
                 }
-                if (searchResultsTracks.isEmpty() && searchResultsArtists.isEmpty() && searchResultsPlaylists.isEmpty()) {
+                try {
+                    when (activeSearchSource) {
+                        SearchSource.SOUNDCLOUD -> performSoundCloudSearch(query)
+                        SearchSource.YOUTUBE -> performYoutubeSearch(query)
+                        SearchSource.SPOTIFY -> performSpotifySearch(query)
+                        SearchSource.VK -> performVkSearch(query)
+                        SearchSource.DEEZER -> performDeezerSearch(query)
+                        SearchSource.TIDAL -> performTidalSearch(query)
+                        SearchSource.QOBUZ -> performQobuzSearch(query)
+                    }
+                    if (searchResultsTracks.isEmpty() && searchResultsArtists.isEmpty() && searchResultsAlbums.isEmpty() && searchResultsPlaylists.isEmpty()) {
+                        performOfflineSearch(query)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e.printStackTrace()
                     performOfflineSearch(query)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                e.printStackTrace()
-                performOfflineSearch(query)
-            }
 
-            try {
-                applyTrackVerification(query)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                e.printStackTrace()
-                if (verifiedOnly && trackSectionVisible()) {
-                    trackVerificationStatus = TrackVerification.Status.UNAVAILABLE
+                // Clear the search loading state as soon as primary results arrive instead of waiting
+                // for slower cross-catalog track verification badges (#83).
+                isSearchLoading = false
+
+                try {
+                    applyTrackVerification(query)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    if (verifiedOnly && trackSectionVisible()) {
+                        trackVerificationStatus = TrackVerification.Status.UNAVAILABLE
+                    }
                 }
-            }
 
-            isSearchLoading = false
-            warmTopResults(query)
+                warmTopResults(query)
+            } finally {
+                isSearchLoading = false
+            }
         }
 
         private var warmStreamsJob: kotlinx.coroutines.Job? = null
@@ -995,14 +1118,24 @@
             withContext(Dispatchers.IO) {
                 val db = AppDatabase.getDatabase(getApplication()).downloadDao()
 
-                // 1. Downloaded tracks
+                // Match both sections in one pass. Keep Kotlin Unicode casing
+                // for non-ASCII artist names and preserve the database order.
+                val matchingTracks = ArrayList<LocalTrack>()
+                val matchingArtists = LinkedHashMap<String, LocalTrack>()
+                try {
+                    for (row in db.getAllTracksList()) {
+                        val artist = row.artist.lowercase()
+                        val artistMatch = artist.contains(cleanQuery)
+                        if (artistMatch) matchingArtists.putIfAbsent(artist.trim(), row)
+                        if (artistMatch || row.title.lowercase().contains(cleanQuery)) matchingTracks.add(row)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Other offline sources are still available.
+                }
                 val downloadedTracks: List<Track> = try {
-                    db.getAllTracksList().filter {
-                        it.localAudioPath.isNotEmpty() && (
-                            it.title.lowercase().contains(cleanQuery) ||
-                            it.artist.lowercase().contains(cleanQuery)
-                        )
-                    }.map {
+                    matchingTracks.map {
                         it.toTrack(
                             artworkOverride = it.localArtworkPath.ifEmpty { it.artworkUrl },
                             isLiked = true
@@ -1081,9 +1214,7 @@
                 }
 
                 val downloadedArtists: List<User> = try {
-                    db.getAllTracksList().filter {
-                        it.localAudioPath.isNotEmpty() && it.artist.lowercase().contains(cleanQuery)
-                    }.map {
+                    matchingArtists.values.map {
                         User(
                             id = kotlin.math.abs(it.artist.hashCode().toLong()),
                             username = it.artist,
@@ -1127,17 +1258,21 @@
                 }
 
                 val allMatchedPlaylists: List<Playlist> = (downloadedPlaylists + homePlaylists).distinctBy { it.id }
+                val matchedAlbums = allMatchedPlaylists.filter { it.isRealAlbum }
+                val matchedNonAlbumPlaylists = allMatchedPlaylists.filterNot { it.isRealAlbum }
 
                 withContext(Dispatchers.Main) {
                     searchResultsTracks.clear()
                     searchResultsArtists.clear()
+                    searchResultsAlbums.clear()
                     searchResultsPlaylists.clear()
 
                     when (activeFilter) {
                         SearchFilter.ALL -> {
                             searchResultsTracks.addAll(allMatchedTracks)
                             searchResultsArtists.addAll(allMatchedArtists)
-                            searchResultsPlaylists.addAll(allMatchedPlaylists)
+                            searchResultsAlbums.addAll(matchedAlbums)
+                            searchResultsPlaylists.addAll(matchedNonAlbumPlaylists)
                         }
                         SearchFilter.TRACKS -> {
                             searchResultsTracks.addAll(allMatchedTracks)
@@ -1146,7 +1281,8 @@
                             searchResultsArtists.addAll(allMatchedArtists)
                         }
                         SearchFilter.PLAYLISTS -> {
-                            searchResultsPlaylists.addAll(allMatchedPlaylists)
+                            searchResultsAlbums.addAll(matchedAlbums)
+                            searchResultsPlaylists.addAll(matchedNonAlbumPlaylists)
                         }
                     }
                 }
@@ -1267,6 +1403,8 @@
                         searchResultsSpotifyPlaylists.addAll(results.playlists)
                         searchResultsSpotifyArtists.clear()
                         searchResultsSpotifyArtists.addAll(results.artists)
+                        searchResultsSpotifyTopUris.clear()
+                        searchResultsSpotifyTopUris.addAll(results.topResultUris)
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -1356,8 +1494,11 @@
                         searchResultsYoutubePlaylists.clear(); searchResultsYoutubePlaylists.addAll(result.playlists)
                         searchResultsYoutubeArtists.clear(); searchResultsYoutubeArtists.addAll(result.artists)
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     e.printStackTrace()
+                    youtubeSearchFailed = true
                 }
             }
         }
@@ -1369,8 +1510,8 @@
             }.getOrDefault(emptyList()).map { it.title.orEmpty() to it.displayArtist.ifBlank { it.user?.username.orEmpty() } }
             val repaired = SearchQueryRepair.repairedQuery(query, candidates) ?: return
             if (searchQuery.trim() != query.trim()) return
-            searchResultsTracks.clear(); searchResultsArtists.clear(); searchResultsPlaylists.clear()
-            tracksNextUrl = null; artistsNextUrl = null; playlistsNextUrl = null
+            searchResultsTracks.clear(); searchResultsArtists.clear(); searchResultsAlbums.clear(); searchResultsPlaylists.clear()
+            tracksNextUrl = null; artistsNextUrl = null; albumsNextUrl = null; playlistsNextUrl = null
             searchCorrectedQuery = repaired
             performSoundCloudSearch(repaired, isRetry = true)
         }
@@ -1379,12 +1520,17 @@
             coroutineScope {
                 when (activeFilter) {
                     SearchFilter.ALL -> {
-                        val tracksDef = async { try { api.searchTracks(query, limit = 5) } catch (e: Exception) { null } }
-                        val usersDef = async { try { api.searchUsers(query, limit = 5) } catch (e: Exception) { null } }
-                        val playlistsDef = async { try { api.searchPlaylists(query, limit = 5) } catch (e: Exception) { null } }
+                        val tracksDef = async { try { api.searchTracks(query, limit = 15) } catch (e: Exception) { null } }
+                        val usersDef = async { try { api.searchUsers(query, limit = 10) } catch (e: Exception) { null } }
+                        val albumsDef = async { try { api.searchAlbumsPageMobile(query, limit = 12) } catch (e: Exception) { null } }
+                        val playlistsDef = async { try { api.searchPlaylistsPageMobile(query, limit = 8) } catch (e: Exception) { null } }
 
                         tracksDef.await()?.let { searchResultsTracks.addAll(BlockManager.filterBlocked(it.collection)); tracksNextUrl = it.next_href }
                         usersDef.await()?.let { searchResultsArtists.addAll(it.collection.filter { artist -> artist.id !in BlockManager.blockedArtistIdsFlow.value }); artistsNextUrl = it.next_href }
+                        albumsDef.await()?.let { res ->
+                            searchResultsAlbums.addAll(res.collection.map { if (it.isRealAlbum) it else it.copy(isAlbum = true) })
+                            albumsNextUrl = res.next_href
+                        }
                         playlistsDef.await()?.let { searchResultsPlaylists.addAll(it.collection); playlistsNextUrl = it.next_href }
                     }
                     SearchFilter.TRACKS -> {
@@ -1394,7 +1540,16 @@
                         val response = api.searchUsers(query, limit = 30); searchResultsArtists.addAll(response.collection.filter { artist -> artist.id !in BlockManager.blockedArtistIdsFlow.value }); artistsNextUrl = response.next_href
                     }
                     SearchFilter.PLAYLISTS -> {
-                        val response = api.searchPlaylists(query, limit = 30); searchResultsPlaylists.addAll(response.collection); playlistsNextUrl = response.next_href
+                        val albumsDef = async { try { api.searchAlbumsPageMobile(query, limit = 15) } catch (e: Exception) { null } }
+                        val playlistsDef = async { try { api.searchPlaylistsPageMobile(query, limit = 25) } catch (e: Exception) { null } }
+                        albumsDef.await()?.let { res ->
+                            searchResultsAlbums.addAll(res.collection.map { if (it.isRealAlbum) it else it.copy(isAlbum = true) })
+                            albumsNextUrl = res.next_href
+                        }
+                        playlistsDef.await()?.let { res ->
+                            searchResultsPlaylists.addAll(res.collection)
+                            playlistsNextUrl = res.next_href
+                        }
                     }
                 }
             }
@@ -1405,8 +1560,16 @@
 
         fun loadMoreSearchResults() {
             if (isSearchLoadingMore) return
-            viewModelScope.launch {
-                isSearchLoadingMore = true
+            val generation = searchGeneration
+            val query = searchQuery
+            val source = activeSearchSource
+            val filter = activeFilter
+            isSearchLoadingMore = true
+            searchPageJob = viewModelScope.launch {
+                suspend fun checkRequest() {
+                    currentCoroutineContext().ensureActive()
+                    check(generation == searchGeneration && searchQuery == query && activeSearchSource == source && activeFilter == filter) { "Search changed" }
+                }
                 try {
                     if (activeSearchSource == SearchSource.VK) {
                         // Offset follows what the page returned, not what survived the verified
@@ -1416,6 +1579,7 @@
                         if (searchQuery.isNotBlank() && currentCount > 0) {
                             val vkApi = com.alananasss.kittytune.data.vk.VkApi(getApplication())
                             val results = vkApi.searchAudios(searchQuery, offset = currentCount)
+                            checkRequest()
                             vkSearchFetchedCount = currentCount + results.tracks.size
                             if (results.tracks.isNotEmpty()) {
                                 val newTracks = BlockManager.filterBlocked(results.tracks.filter { nt -> searchResultsVk.none { it.id == nt.id && it.user?.id == nt.user?.id } })
@@ -1428,6 +1592,7 @@
                             val contResult = withContext(Dispatchers.IO) {
                                 YouTube.searchContinuation(continuation).getOrNull()
                             }
+                            checkRequest()
                             youtubeContinuation = contResult?.continuation
                             val newTracks = contResult?.items?.mapNotNull { item ->
                                 if (item is SongItem) {
@@ -1460,24 +1625,33 @@
                             SearchFilter.TRACKS -> {
                                 if (tracksNextUrl != null) {
                                     val response = api.getSearchTracksNextPage(tracksNextUrl!!)
+                                    checkRequest()
                                     appendVerifiedTracks(searchResultsTracks, BlockManager.filterBlocked(response.collection))
                                     tracksNextUrl = response.next_href
                                 }
                             }
                             SearchFilter.ARTISTS -> {
                                 if (artistsNextUrl != null) {
-                                    val response = api.getSearchUsersNextPage(artistsNextUrl!!); searchResultsArtists.addAll(response.collection.filter { artist -> artist.id !in BlockManager.blockedArtistIdsFlow.value }); artistsNextUrl = response.next_href
+                                    val response = api.getSearchUsersNextPage(artistsNextUrl!!); checkRequest(); searchResultsArtists.addAll(response.collection.filter { artist -> artist.id !in BlockManager.blockedArtistIdsFlow.value }); artistsNextUrl = response.next_href
                                 }
                             }
                             SearchFilter.PLAYLISTS -> {
+                                if (albumsNextUrl != null) {
+                                    val response = api.getPlaylistsPageMobile(albumsNextUrl!!)
+                                    checkRequest()
+                                    searchResultsAlbums.addAll(response.collection.map { if (it.isRealAlbum) it else it.copy(isAlbum = true) })
+                                    albumsNextUrl = response.next_href
+                                }
                                 if (playlistsNextUrl != null) {
-                                    val response = api.getSearchPlaylistsNextPage(playlistsNextUrl!!); searchResultsPlaylists.addAll(response.collection); playlistsNextUrl = response.next_href
+                                    val response = api.getPlaylistsPageMobile(playlistsNextUrl!!); checkRequest(); searchResultsPlaylists.addAll(response.collection); playlistsNextUrl = response.next_href
                                 }
                             }
                             else -> {}
                         }
                     }
-                } catch (e: Exception) { e.printStackTrace() } finally { isSearchLoadingMore = false }
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e
+                } catch (e: Exception) { e.printStackTrace()
+                } finally { if (generation == searchGeneration) isSearchLoadingMore = false }
             }
         }
 
@@ -1487,8 +1661,14 @@
         }
 
         private sealed interface FavoriteArtistTarget {
-            data class SoundCloud(val artistId: Long) : FavoriteArtistTarget
-            data class Spotify(val spotifyId: String) : FavoriteArtistTarget
+            val cacheKey: String
+
+            data class SoundCloud(val artistId: Long) : FavoriteArtistTarget {
+                override val cacheKey: String get() = "sc:$artistId"
+            }
+            data class Spotify(val spotifyId: String) : FavoriteArtistTarget {
+                override val cacheKey: String get() = "sp:$spotifyId"
+            }
         }
 
         private fun buildFavoriteArtistTargets(
@@ -1513,12 +1693,46 @@
         }
 
         private fun observeArtistReleases() {
+            val cacheReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+            viewModelScope.launch {
+                try {
+                    val cachedEntries = withContext(Dispatchers.IO) { ArtistReleasesCache.read() }
+                    if (cachedEntries.isNotEmpty()) {
+                        releasesMutex.withLock {
+                            releasesByTarget.putAll(cachedEntries)
+                        }
+                        publishArtistReleasesLocked()
+                    }
+                } finally {
+                    cacheReady.complete(Unit)
+                }
+            }
+
+            viewModelScope.launch {
+                streamReleasesSignal.collect { rawStream ->
+                    cacheReady.await()
+                    val artistIds = currentSoundCloudArtistIds
+                    if (rawStream.isEmpty() || artistIds.isEmpty()) return@collect
+                    var changed = false
+                    releasesMutex.withLock {
+                        changed = ArtistReleasesCache.mergeStreamItems(
+                            streamItems = rawStream,
+                            knownSoundCloudIds = artistIds,
+                            entries = releasesByTarget,
+                        )
+                    }
+                    if (changed) {
+                        publishArtistReleasesLocked()
+                        persistReleasesCacheLocked()
+                    }
+                }
+            }
+
             viewModelScope.launch {
                 val savedIds = DownloadManager.getSavedArtists()
                     .map { artists -> artists.map { it.id }.filter { it > 0L }.distinct() }
                     .distinctUntilChanged()
-                val releasesByTarget = mutableMapOf<FavoriteArtistTarget, List<ArtistRelease>>()
-                var lastRefresh = -1
+                var lastRefresh = 0
                 combine(
                     savedIds,
                     com.alananasss.kittytune.data.local.PlayerPreferences.likedSpotifyArtistsVersion,
@@ -1527,29 +1741,87 @@
                 ) { ids, _, ready, refresh ->
                     Triple(ids, ready, refresh)
                 }.collectLatest { (ids, ready, refresh) ->
+                    cacheReady.await()
                     val targets = buildFavoriteArtistTargets(
                         savedIds = ids,
                         likedSpotifyIds = playerPrefs.getLikedSpotifyArtists(),
                         includeSoundCloud = ready,
                     )
-                    releasesByTarget.keys.retainAll(targets.toSet())
-                    publishArtistReleases(releasesByTarget.values.flatten())
-                    if (targets.isEmpty() || !NetworkUtils.isInternetAvailable(getApplication())) return@collectLatest
+                    currentSoundCloudArtistIds = targets.filterIsInstance<FavoriteArtistTarget.SoundCloud>()
+                        .mapTo(HashSet()) { it.artistId }
+                    val targetKeys = targets.mapTo(HashSet(targets.size)) { it.cacheKey }
 
-                    val targetsToLoad = if (refresh != lastRefresh) targets else targets.filterNot { it in releasesByTarget }
-                    for (batch in targetsToLoad.chunked(4)) {
-                        val results = coroutineScope {
-                            batch.map { target -> async { target to fetchFavoriteArtistReleases(target) } }
-                                .awaitAll()
+                    val targetsToLoad = releasesMutex.withLock {
+                        if (ready) {
+                            releasesByTarget.keys.retainAll(targetKeys)
+                        } else {
+                            // Keep cached SoundCloud releases while client_id is still initializing.
+                            releasesByTarget.keys.retainAll { key -> key.startsWith("sc:") || key in targetKeys }
                         }
-                        for ((target, releases) in results) {
-                            if (releases != null) releasesByTarget[target] = releases
+                        val now = System.currentTimeMillis()
+                        val forceAll = refresh != lastRefresh
+                        targets.filter { target ->
+                            if (forceAll) {
+                                true
+                            } else {
+                                val cached = releasesByTarget[target.cacheKey]
+                                cached == null || (now - cached.fetchedAtMs) >= ArtistReleasesCache.REFRESH_TTL_MS
+                            }
                         }
-                        publishArtistReleases(releasesByTarget.values.flatten())
                     }
-                    lastRefresh = refresh
+                    publishArtistReleasesLocked()
+                    if (targets.isEmpty() || targetsToLoad.isEmpty() || !NetworkUtils.isInternetAvailable(getApplication())) {
+                        lastRefresh = refresh
+                        return@collectLatest
+                    }
+
+                    var dirty = false
+                    var batchesDone = 0
+                    try {
+                        for (batch in targetsToLoad.chunked(4)) {
+                            val results = coroutineScope {
+                                batch.map { target -> async { target to fetchFavoriteArtistReleases(target) } }
+                                    .awaitAll()
+                            }
+                            val fetchedAt = System.currentTimeMillis()
+                            releasesMutex.withLock {
+                                for ((target, releases) in results) {
+                                    if (releases != null) {
+                                        releasesByTarget[target.cacheKey] = ArtistReleasesCache.Entry(
+                                            fetchedAtMs = fetchedAt,
+                                            releases = releases,
+                                        )
+                                        dirty = true
+                                    }
+                                }
+                            }
+                            publishArtistReleasesLocked()
+                            batchesDone++
+                            if (dirty && batchesDone % 8 == 0) {
+                                persistReleasesCacheLocked()
+                                dirty = false
+                            }
+                        }
+                        lastRefresh = refresh
+                    } finally {
+                        if (dirty) {
+                            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                                persistReleasesCacheLocked()
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        private suspend fun publishArtistReleasesLocked() {
+            val all = releasesMutex.withLock { releasesByTarget.values.flatMap { it.releases } }
+            publishArtistReleases(all)
+        }
+
+        private suspend fun persistReleasesCacheLocked() {
+            val snapshot = releasesMutex.withLock { HashMap(releasesByTarget) }
+            withContext(Dispatchers.IO) { ArtistReleasesCache.write(snapshot) }
         }
 
         private fun publishArtistReleases(releases: List<ArtistRelease>) {
@@ -1604,24 +1876,26 @@
         private suspend fun fetchSoundCloudArtistReleases(artistId: Long, today: LocalDate): List<ArtistRelease>? = coroutineScope {
             val tracksDef = async {
                 fetchReleaseData {
-                    val collected = mutableListOf<Track>()
-                    val firstPage = api.getUserTracks(artistId, limit = 50)
-                    collected.addAll(firstPage.collection.filterNotNull())
-                    val nextHref = firstPage.next_href
-                    if (!nextHref.isNullOrBlank()) {
-                        runCatching { api.getUserTracksNextPage(nextHref).collection.filterNotNull() }
-                            .getOrNull()?.let(collected::addAll)
-                    }
-                    collected.filter { it.user == null || it.user.id == artistId }.distinctBy { it.id }
+                    api.getUserTracks(artistId, limit = 20).collection
+                        .filterNotNull()
+                        .filter { it.user == null || it.user.id == artistId }
+                        .distinctBy { it.id }
                 }
             }
-            val albumsDef = async { api.loadReleaseAlbums(artistId, limit = 50) }
+            val albumsDef = async {
+                api.loadReleaseAlbums(
+                    artistId = artistId,
+                    limit = 15,
+                    recentCutoff = today.minusDays(180),
+                )
+            }
             val loadedTracks = tracksDef.await()
             val loadedRecords = albumsDef.await()
             if (loadedTracks == null && loadedRecords == null) return@coroutineScope null
 
             ArtistRelease.latestOf(loadedTracks.orEmpty(), loadedRecords.orEmpty())
                 .filter { it.day?.isAfter(today.plusDays(1)) != true }
+                .forShelf()
         }
 
         private suspend fun loadFromCache() = withContext(Dispatchers.Default) {
@@ -1634,7 +1908,22 @@
                     if (data.sections.isNotEmpty()) {
                         homeSections.clear()
                         data.sections.forEach { section ->
-                            val content: List<Any> = when (section.type) {
+                            val order = section.order
+                            val content: List<Any> = if (order != null) {
+                                val t = (section.tracks as? List<*>).orEmpty().filterIsInstance<Track>().iterator()
+                                val p = (section.playlists as? List<*>).orEmpty().filterIsInstance<Playlist>().iterator()
+                                val u = (section.users as? List<*>).orEmpty().filterIsInstance<User>().iterator()
+                                val r = (section.reposts as? List<*>).orEmpty().filterIsInstance<com.alananasss.kittytune.domain.CaptionedRepostItem>().iterator()
+                                order.mapNotNull { c ->
+                                    when (c) {
+                                        'T' -> if (t.hasNext()) t.next() else null
+                                        'P' -> if (p.hasNext()) p.next() else null
+                                        'U' -> if (u.hasNext()) u.next() else null
+                                        'R' -> if (r.hasNext()) r.next() else null
+                                        else -> null
+                                    }
+                                }
+                            } else when (section.type) {
                                 SectionType.TRACKS_ROW -> section.tracks
                                 SectionType.STATIONS_ROW -> section.playlists
                                 SectionType.ARTISTS_ROW -> section.users
@@ -1646,7 +1935,24 @@
                             if (content.isNotEmpty()) {
                                 val locTitle = com.alananasss.kittytune.utils.SoundCloudLocalizationUtils.localizeSectionTitle(section.title, getApplication())
                                 val locSub = com.alananasss.kittytune.utils.SoundCloudLocalizationUtils.localizeSectionSubtitle(section.subtitle, getApplication())
-                                homeSections.add(HomeSection(locTitle, locSub, content, section.type, section.id))
+                                val notes = section.notes?.takeIf { it.size == content.size }
+                                homeSections.add(
+                                    HomeSection(
+                                        title = locTitle,
+                                        subtitle = locSub,
+                                        content = content,
+                                        type = section.type,
+                                        id = section.id,
+                                        urn = section.urn,
+                                        layout = section.layout,
+                                        notes = notes,
+                                        filters = section.filters,
+                                        promo = section.promo,
+                                        rows = section.rows,
+                                        columns = section.columns,
+                                        action = section.action,
+                                    )
+                                )
                             }
                         }
                     }
@@ -1662,14 +1968,31 @@
                 try {
                     val sectionsCache = homeSections.map { section ->
                         HomeSectionCache(
-                            section.title,
-                            section.subtitle,
-                            section.type,
-                            section.content.filterIsInstance<Track>(),
-                            section.content.filterIsInstance<Playlist>(),
-                            section.content.filterIsInstance<User>(),
-                            section.content.filterIsInstance<com.alananasss.kittytune.domain.CaptionedRepostItem>(),
-                            section.id
+                            title = section.title,
+                            subtitle = section.subtitle,
+                            type = section.type,
+                            tracks = section.content.filterIsInstance<Track>(),
+                            playlists = section.content.filterIsInstance<Playlist>(),
+                            users = section.content.filterIsInstance<User>(),
+                            reposts = section.content.filterIsInstance<com.alananasss.kittytune.domain.CaptionedRepostItem>(),
+                            id = section.id,
+                            urn = section.urn,
+                            layout = section.layout,
+                            notes = section.notes,
+                            filters = section.filters,
+                            promo = section.promo,
+                            rows = section.rows,
+                            columns = section.columns,
+                            action = section.action,
+                            order = section.content.joinToString("") { item ->
+                                when (item) {
+                                    is Track -> "T"
+                                    is Playlist -> "P"
+                                    is User -> "U"
+                                    is com.alananasss.kittytune.domain.CaptionedRepostItem -> "R"
+                                    else -> "?"
+                                }
+                            },
                         )
                     }
                     val data = HomeCacheData(userProfile, sectionsCache)
@@ -2008,7 +2331,7 @@
                             val favoriteArtistIds = sourceTracks.mapNotNull { it.user?.id }.filter { it > 0 }.distinct().shuffled().take(5)
                             if (favoriteArtistIds.isNotEmpty()) {
                                 val artistAlbums = favoriteArtistIds.map { artistId ->
-                                    async { try { api.getUserAlbums(artistId).collection } catch (e: Exception) { emptyList() } }
+                                    async { try { api.fetchUserAlbumsPageMobile(artistId).collection } catch (e: Exception) { emptyList() } }
                                 }.map { it.await() }.flatten()
                                 finalAlbumList.addAll(artistAlbums)
                             }
@@ -2019,7 +2342,7 @@
 
                             if (topGenres.isNotEmpty()) {
                                 val genreAlbums = topGenres.map { genre ->
-                                    async { try { api.searchAlbums(genre, limit = 5).collection } catch (e: Exception) { emptyList() } }
+                                    async { try { api.searchAlbumsPageMobile(genre, limit = 5).collection } catch (e: Exception) { emptyList() } }
                                 }.map { it.await() }.flatten()
                                 finalAlbumList.addAll(genreAlbums)
                             }
@@ -2027,7 +2350,7 @@
                             try {
                                 val sampleGenres = listOf("Electronic", "Hip-Hop", "Indie", "R&B", "Synthwave", "House", "Pop", "Rock").shuffled().take(2)
                                 sampleGenres.forEach { genre ->
-                                    finalAlbumList.addAll(api.searchAlbums(genre, limit = 5).collection)
+                                    finalAlbumList.addAll(api.searchAlbumsPageMobile(genre, limit = 5).collection)
                                 }
                             } catch (_: Exception) {}
                         }
@@ -2035,7 +2358,7 @@
                             try {
                                 val sampleGenres = listOf("Electronic", "Hip-Hop", "Indie", "R&B", "Synthwave", "House", "Pop", "Rock").shuffled().take(2)
                                 sampleGenres.forEach { genre ->
-                                    finalAlbumList.addAll(api.searchAlbums(genre, limit = 5).collection)
+                                    finalAlbumList.addAll(api.searchAlbumsPageMobile(genre, limit = 5).collection)
                                 }
                             } catch (_: Exception) {}
                         }
@@ -2183,41 +2506,34 @@
                     val historySectionDef = async { fetchHistoryBasedSection() }
                     val discoverySectionDef = async { fetchDiscoverySection(guestSeedTracks) }
                     val recommendationsDef = async { fetchTrackRecommendations(guestSeedTracks) }
-                    val mixedSelectionsDef = async { fetchMixedSelections() }
 
                     val genericSections = genericSectionsDef.await()
                     val personalSections = personalSectionsDef.await()
                     val historySection = historySectionDef.await()
                     val discoverySection = discoverySectionDef.await()
                     val recommendationsSection = recommendationsDef.await()
-                    val mixedSelections = mixedSelectionsDef.await()
 
                     if (discoverySection != null) allSections.add(discoverySection)
-
-                    // Trending tracks from generic sections (equivalent to stream in authenticated mode)
-                    val trendingSection = genericSections.firstOrNull { it.id == "trending" }
-                    if (trendingSection != null) allSections.add(trendingSection)
-
                     if (recommendationsSection != null) allSections.add(recommendationsSection)
                     if (historySection != null) allSections.add(historySection)
 
                     allSections.addAll(personalSections)
 
-                    // Add generic fallback albums only if personalSections did not already include albums
-                    if (personalSections.none { it.id == "albums" }) {
-                        val genericAlbums = genericSections.firstOrNull { it.id == "albums" }
-                        if (genericAlbums != null) allSections.add(genericAlbums)
-                    }
-
-                    // Add mixed selections (Curated by SoundCloud, Artists to watch out for, Trending by genre)
-                    if (mixedSelections.isNotEmpty()) {
-                        val insertIdx = if (allSections.size > 1) 1 else allSections.size
-                        allSections.addAll(insertIdx, mixedSelections)
-                    }
+                    // Aligned with Desktop: add guest generic shelves directly, avoiding duplicate albums
+                    // if personalSections already supplied albums for you.
+                    val hasPersonalAlbums = personalSections.any { it.id == "albums" }
+                    allSections.addAll(
+                        if (hasPersonalAlbums) genericSections.filterNot { it.id == "albums" } else genericSections
+                    )
                 }
 
                 if (allSections.isNotEmpty()) {
-                    homeSections.clear(); homeSections.addAll(allSections); saveToCache()
+                    val seenTitles = HashSet<String>()
+                    val seenKeys = HashSet<String>()
+                    val distinct = allSections.filter { s ->
+                        seenKeys.add(s.key) && (s.title.isBlank() || seenTitles.add(s.title.lowercase()))
+                    }
+                    homeSections.clear(); homeSections.addAll(distinct); saveToCache()
                 } else {
                     delay(2000)
                     if (homeSections.isEmpty()) loadGuestData()
@@ -2229,6 +2545,7 @@
             val sections = mutableListOf<HomeSection>()
             try {
                 coroutineScope {
+                    val mixedDef = async { runCatching { fetchMixedSelections() }.getOrDefault(emptyList()) }
                     val trendingDef = async {
                         try {
                             api.getCharts(kind = "trending", genre = "soundcloud:genres:all-music").collection.mapNotNull { it.track }
@@ -2236,6 +2553,16 @@
                             emptyList()
                         }
                     }
+                    val topDef = async {
+                        try {
+                            api.getCharts(kind = "top", genre = "soundcloud:genres:all-music").collection.mapNotNull { it.track }
+                        } catch (e: Exception) {
+                            emptyList()
+                        }
+                    }
+
+                    val mixed = mixedDef.await()
+                    if (mixed.isNotEmpty()) sections.addAll(mixed)
 
                     val trending = trendingDef.await()
                     if (trending.isNotEmpty()) {
@@ -2250,6 +2577,19 @@
                         )
                     }
 
+                    val top = topDef.await()
+                    if (top.isNotEmpty()) {
+                        sections.add(
+                            HomeSection(
+                                getString(R.string.home_top_charts),
+                                null,
+                                top,
+                                SectionType.TRACKS_ROW,
+                                id = "top_charts"
+                            )
+                        )
+                    }
+
                     val albumsDef = async {
                         val albumList = mutableListOf<Playlist>()
                         try {
@@ -2257,7 +2597,7 @@
                             val trendingArtistIds = trending.mapNotNull { it.user?.id }.filter { it > 0 }.distinct().shuffled().take(5)
                             if (trendingArtistIds.isNotEmpty()) {
                                 val artistAlbumsDeferred = trendingArtistIds.map { artistId ->
-                                    async { try { api.getUserAlbums(artistId).collection } catch (e: Exception) { emptyList() } }
+                                    async { try { api.fetchUserAlbumsPageMobile(artistId).collection } catch (e: Exception) { emptyList() } }
                                 }
                                 val artistAlbums = artistAlbumsDeferred.map { it.await() }.flatten()
                                 albumList.addAll(artistAlbums)
@@ -2267,7 +2607,7 @@
                             if (albumList.size < 6) {
                                 val sampleGenres = listOf("Electronic", "Hip-Hop", "Indie", "R&B", "Synthwave", "House", "Pop", "Rock", "Lo-Fi").shuffled().take(3)
                                 val genreAlbumsDeferred = sampleGenres.map { genre ->
-                                    async { try { api.searchAlbums(genre, limit = 5).collection } catch (e: Exception) { emptyList() } }
+                                    async { try { api.searchAlbumsPageMobile(genre, limit = 5).collection } catch (e: Exception) { emptyList() } }
                                 }
                                 val genreAlbums = genreAlbumsDeferred.map { it.await() }.flatten()
                                 albumList.addAll(genreAlbums)
@@ -2277,6 +2617,18 @@
                         }
                         albumList.distinctBy { it.id }.shuffled().take(10)
                     }
+                    val hiphopDef = async { try { api.searchTracks("Hip-Hop & Rap", limit = 20).collection } catch (e: Exception) { emptyList() } }
+                    val electroDef = async { try { api.searchPlaylistsPageMobile("Electro House 2026", limit = 10).collection } catch (e: Exception) { emptyList() } }
+                    val artistsDef = async {
+                        try {
+                            val l1 = api.searchUsers("Billboard", limit = 5).collection
+                            val l2 = api.searchUsers("Official Music", limit = 5).collection
+                            (l1 + l2).distinctBy { it.id }.shuffled()
+                        } catch (e: Exception) {
+                            emptyList()
+                        }
+                    }
+                    val popDef = async { try { api.searchTracks("Pop Music Trending", limit = 20).collection } catch (e: Exception) { emptyList() } }
 
                     val albums = albumsDef.await()
                     if (albums.isNotEmpty()) {
@@ -2290,6 +2642,14 @@
                             )
                         )
                     }
+                    val hiphop = hiphopDef.await()
+                    if (hiphop.isNotEmpty()) sections.add(HomeSection(getString(R.string.category_genre_hiphop), null, hiphop, SectionType.TRACKS_ROW, id = "guest_hiphop"))
+                    val electro = electroDef.await()
+                    if (electro.isNotEmpty()) sections.add(HomeSection(getString(R.string.category_genre_electro), null, electro, SectionType.STATIONS_ROW, id = "guest_electro"))
+                    val artists = artistsDef.await()
+                    if (artists.isNotEmpty()) sections.add(HomeSection(getString(R.string.lib_artists), null, artists, SectionType.ARTISTS_ROW, id = "guest_artists"))
+                    val pop = popDef.await()
+                    if (pop.isNotEmpty()) sections.add(HomeSection(getString(R.string.category_genre_pop), null, pop, SectionType.TRACKS_ROW, id = "guest_pop"))
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -2299,10 +2659,17 @@
 
         private suspend fun loadAuthenticatedData() {
             try {
-                val me = api.getMe()
+                val me = api.getMePreferMobile()
                 userProfile = me
                 val pPrefs = com.alananasss.kittytune.data.local.PlayerPreferences(getApplication())
-                pPrefs.rememberSoundCloudTier(me)
+                if (me.consumerPlanTitle != null) {
+                    pPrefs.rememberSoundCloudTier(me)
+                } else {
+                    runCatching { api.getAndroidConfiguration() }.getOrNull()?.let { cfg ->
+                        val planId = cfg.consumerPlan?.planId?.lowercase()
+                        pPrefs.setSoundCloudGoPlus(planId == "high_tier" || planId == "go_plus")
+                    }
+                }
                 pPrefs.setCachedAvatarUrl(me.avatarUrl)
                 com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = me.avatarUrl
                 val allSections = mutableListOf<HomeSection>()
@@ -2320,6 +2687,7 @@
                         } catch (e: Exception) { emptyList() }
                     }
 
+                    LikeRepository.awaitReady()
                     val localLikes = LikeRepository.likedTracks.value
                     val sourceLikes = if (localLikes.size > 20) localLikes else {
                         try { api.getUserTrackLikes(me.id, limit = 50).collection.map { it.track } } catch(e:Exception) { emptyList() }
@@ -2330,55 +2698,64 @@
                     val historySectionDef = async { fetchHistoryBasedSection() }
                     val discoverySectionDef = async { fetchDiscoverySection(sourceLikes) }
                     val recommendationsDef = async { fetchTrackRecommendations(localLikes) }
-                    val homeQueryRepostsDef = async { fetchHomeQueryReposts() }
+
+                    val sduiDef = async { com.alananasss.kittytune.data.sections.HomeSdui.fetch() }
 
                     val discoverySection = discoverySectionDef.await()
                     if (discoverySection != null) allSections.add(discoverySection)
 
+                    val sduiSections = sduiDef.await()
+                    val sduiHasReposts = sduiSections?.any { it.layout == HomeLayout.REPOSTS } == true
+
                     val rawStream = streamDef.await()
+                    if (rawStream.isNotEmpty()) {
+                        streamReleasesSignal.tryEmit(rawStream)
+                    }
                     val rawActivities = activitiesDef.await()
 
-                    // 1. Official SoundCloud Captioned Reposts (from /home/query)
-                    val officialRepostsSection = homeQueryRepostsDef.await()
-                    if (officialRepostsSection != null) {
-                        allSections.add(officialRepostsSection)
-                    } else {
-                        // Fallback: only items that actually have a non-blank caption!
-                        val streamReposts = rawStream
-                            .filter { it.type == "track-repost" && it.user != null && it.track != null && !it.caption.isNullOrBlank() }
-                            .map {
-                                com.alananasss.kittytune.domain.CaptionedRepostItem(
-                                    reposter = it.user!!,
-                                    track = it.track!!,
-                                    caption = it.caption,
-                                    createdAt = it.createdAt
+                    // 1. Official SoundCloud Captioned Reposts (from /home/query) only when SDUI didn't supply them
+                    if (!sduiHasReposts) {
+                        val officialRepostsSection = fetchHomeQueryReposts()
+                        if (officialRepostsSection != null) {
+                            allSections.add(officialRepostsSection)
+                        } else {
+                            // Fallback: only items that actually have a non-blank caption!
+                            val streamReposts = rawStream
+                                .filter { it.type == "track-repost" && it.user != null && it.track != null && !it.caption.isNullOrBlank() }
+                                .map {
+                                    com.alananasss.kittytune.domain.CaptionedRepostItem(
+                                        reposter = it.user!!,
+                                        track = it.track!!,
+                                        caption = it.caption,
+                                        createdAt = it.createdAt
+                                    )
+                                }
+
+                            val activityReposts = rawActivities
+                                .filter { it.type == "track-repost" && it.user != null && it.track != null && !it.caption.isNullOrBlank() }
+                                .map {
+                                    com.alananasss.kittytune.domain.CaptionedRepostItem(
+                                        reposter = it.user!!,
+                                        track = it.track!!,
+                                        caption = it.caption,
+                                        createdAt = it.createdAt
+                                    )
+                                }
+
+                            val friendReposts = (streamReposts + activityReposts)
+                                .distinctBy { "${it.reposter.id}_${it.track.id}" }
+
+                            if (friendReposts.isNotEmpty()) {
+                                allSections.add(
+                                    HomeSection(
+                                        title = getString(R.string.home_reposts_from_friends),
+                                        subtitle = null,
+                                        content = friendReposts,
+                                        type = SectionType.REPOSTS_ROW,
+                                        id = "reposts_from_friends"
+                                    )
                                 )
                             }
-
-                        val activityReposts = rawActivities
-                            .filter { it.type == "track-repost" && it.user != null && it.track != null && !it.caption.isNullOrBlank() }
-                            .map {
-                                com.alananasss.kittytune.domain.CaptionedRepostItem(
-                                    reposter = it.user!!,
-                                    track = it.track!!,
-                                    caption = it.caption,
-                                    createdAt = it.createdAt
-                                )
-                            }
-
-                        val friendReposts = (streamReposts + activityReposts)
-                            .distinctBy { "${it.reposter.id}_${it.track.id}" }
-
-                        if (friendReposts.isNotEmpty()) {
-                            allSections.add(
-                                HomeSection(
-                                    title = getString(R.string.home_reposts_from_friends),
-                                    subtitle = null,
-                                    content = friendReposts,
-                                    type = SectionType.REPOSTS_ROW,
-                                    id = "reposts_from_friends"
-                                )
-                            )
                         }
                     }
 
@@ -2402,14 +2779,14 @@
                         allSections.addAll(personalSections)
                     }
 
-                    // Fetch mixed selections (Trending by genre, Latest from artists you follow, etc)
-                    val mixedSelections = fetchMixedSelections()
-                    if (mixedSelections.isNotEmpty()) {
+                    // SoundCloud's own GraphQL SDUI home when available, lazy mixed-selections fallback otherwise.
+                    val soundCloudSections = sduiSections ?: fetchMixedSelections()
+                    if (soundCloudSections.isNotEmpty()) {
                         val hasReposts = allSections.any { it.id == "reposts_from_friends" || it.type == SectionType.REPOSTS_ROW }
                         val toAdd = if (hasReposts) {
-                            mixedSelections.filterNot { it.id == "reposts_from_friends" || it.type == SectionType.REPOSTS_ROW }
+                            soundCloudSections.filterNot { it.id == "reposts_from_friends" || it.type == SectionType.REPOSTS_ROW }
                         } else {
-                            mixedSelections
+                            soundCloudSections
                         }
                         if (toAdd.isNotEmpty()) {
                             val insertIndex = if (allSections.isNotEmpty()) 1.coerceAtMost(allSections.size) else 0
@@ -2418,9 +2795,16 @@
                     }
                 }
 
-                if (allSections.isNotEmpty()) {
+                // One shelf per name: SoundCloud's own comes first because it was inserted near the top.
+                val seenTitles = HashSet<String>()
+                val seenKeys = HashSet<String>()
+                val distinct = allSections.filter { section ->
+                    seenKeys.add(section.key) && (section.title.isBlank() || seenTitles.add(section.title.lowercase()))
+                }
+
+                if (distinct.isNotEmpty()) {
                     homeSections.clear()
-                    homeSections.addAll(allSections)
+                    homeSections.addAll(distinct)
                     saveToCache()
                 }
             } catch (e: Exception) {
@@ -2484,10 +2868,35 @@
             }
         }
 
+        /** The section whose genre chip is being applied, so its chips can show it is loading. */
+        var replacingSectionKey by mutableStateOf<String?>(null)
+            private set
+
+        /**
+         * A genre chip of SoundCloud's "Trending by genre": the same section, asked again with the chip's params,
+         * replaces the one on the page. Nothing changes if the answer does not come.
+         */
+        fun applyHomeFilter(section: HomeSection, filter: HomeFilter) {
+            if (filter.selected || replacingSectionKey != null) return
+            replacingSectionKey = section.key
+            viewModelScope.launch {
+                try {
+                    val fresh = com.alananasss.kittytune.data.sections.HomeSdui.replace(filter.params) ?: return@launch
+                    val index = homeSections.indexOfFirst { it.key == section.key }
+                    if (index >= 0) {
+                        homeSections[index] = fresh.copy(title = section.title, subtitle = section.subtitle)
+                        saveToCache()
+                    }
+                } finally {
+                    replacingSectionKey = null
+                }
+            }
+        }
+
         private suspend fun fetchMixedSelections(): List<HomeSection> {
             val sections = mutableListOf<HomeSection>()
             try {
-                val response = api.getMixedSelections()
+                val response = api.getMixedSelections(limit = 20)
                 for (selection in response.collection) {
                     if (selection.items?.collection.isNullOrEmpty()) continue
                     if (selection.urn?.contains("recently-played", ignoreCase = true) == true || 
@@ -2553,19 +2962,20 @@
                             else -> selection.id ?: selection.urn
                         }
 
+                        val selectionUrn = selection.urn ?: selection.id
                         if (reposts.isNotEmpty()) {
-                            sections.add(HomeSection(locSectionTitle, locSectionDesc, reposts, SectionType.REPOSTS_ROW, "reposts_from_friends"))
+                            sections.add(HomeSection(locSectionTitle, locSectionDesc, reposts, SectionType.REPOSTS_ROW, "reposts_from_friends", urn = selectionUrn))
                         } else if (tracks.isNotEmpty() && playlists.isEmpty() && users.isEmpty()) {
-                            sections.add(HomeSection(locSectionTitle, locSectionDesc, tracks, if (isLatest) SectionType.HIGHLIGHT_ROW else SectionType.TRACKS_ROW, derivedId))
+                            sections.add(HomeSection(locSectionTitle, locSectionDesc, tracks, if (isLatest) SectionType.HIGHLIGHT_ROW else SectionType.TRACKS_ROW, derivedId, urn = selectionUrn))
                         } else if (playlists.isNotEmpty() && tracks.isEmpty() && users.isEmpty()) {
-                            sections.add(HomeSection(locSectionTitle, locSectionDesc, playlists, SectionType.STATIONS_ROW, derivedId))
+                            sections.add(HomeSection(locSectionTitle, locSectionDesc, playlists, SectionType.STATIONS_ROW, derivedId, urn = selectionUrn))
                         } else if (users.isNotEmpty() && tracks.isEmpty() && playlists.isEmpty()) {
-                            sections.add(HomeSection(locSectionTitle, locSectionDesc, users, SectionType.ARTISTS_ROW, derivedId))
+                            sections.add(HomeSection(locSectionTitle, locSectionDesc, users, SectionType.ARTISTS_ROW, derivedId, urn = selectionUrn))
                         } else {
                             if (tracks.isNotEmpty()) {
-                                sections.add(HomeSection(locSectionTitle, locSectionDesc, tracks, if (isLatest) SectionType.HIGHLIGHT_ROW else SectionType.TRACKS_ROW, derivedId))
+                                sections.add(HomeSection(locSectionTitle, locSectionDesc, tracks, if (isLatest) SectionType.HIGHLIGHT_ROW else SectionType.TRACKS_ROW, derivedId, urn = selectionUrn))
                             } else if (playlists.isNotEmpty()) {
-                                sections.add(HomeSection(locSectionTitle, locSectionDesc, playlists, SectionType.STATIONS_ROW, derivedId))
+                                sections.add(HomeSection(locSectionTitle, locSectionDesc, playlists, SectionType.STATIONS_ROW, derivedId, urn = selectionUrn))
                             }
                         }
                     }
@@ -2723,21 +3133,8 @@
                     (likedTracks + historyTracks).distinctBy { it.id }.take(20)
                 }
 
-                val defaultTags = listOf("Pop", "Alternative", "Hip Hop", "Electro", "Rock", "R&B", "Dance", "World")
-                val defaultCategories = defaultTags.map { tag ->
-                    SearchCategory(
-                        id = tag,
-                        title = tag,
-                        query = tag,
-                        icon = getIconForGenre(tag)
-                    )
-                }
-
                 if (sourceTracks.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        personalizedCategories.clear()
-                        personalizedCategories.addAll(defaultCategories)
-                    }
+                    withContext(Dispatchers.Main) { personalizedCategories.clear() }
                     return@launch
                 }
 
@@ -2775,10 +3172,9 @@
                         icon = getIconForGenre(tag)
                     )
                 }
-                val finalCategories = if (newCategories.isNotEmpty()) newCategories else defaultCategories
                 withContext(Dispatchers.Main) {
                     personalizedCategories.clear()
-                    personalizedCategories.addAll(finalCategories)
+                    personalizedCategories.addAll(newCategories)
                 }
             }
         }

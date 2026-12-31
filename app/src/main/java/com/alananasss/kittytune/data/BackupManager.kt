@@ -1,5 +1,6 @@
 package com.alananasss.kittytune.data
 
+import androidx.room.withTransaction
 import android.content.Context
 import android.net.Uri
 import com.alananasss.kittytune.R
@@ -17,7 +18,7 @@ import java.util.Locale
 
 // Global backup model
 data class FullBackupData(
-    val version: Int = 1,
+    val version: Int = 2,
     val timestamp: Long = System.currentTimeMillis(),
     val localTracks: List<LocalTrack>,
     val localPlaylists: List<LocalPlaylist>,
@@ -27,7 +28,13 @@ data class FullBackupData(
     val likedTracks: List<Track>,
     val achievements: Map<String, Any?>,
     val playerPrefs: Map<String, Any?>,
-    val listeningStats: List<ListeningStatsEvent>? = emptyList()
+    val listeningStats: List<ListeningStatsEvent>? = emptyList(),
+    val preferenceTypes: Map<String, Map<String, String>>? = null,
+    val folders: List<LibraryFolder>? = null,
+    val itemMetas: List<LibraryItemMeta>? = null,
+    val trims: List<TrackTrimRow>? = null,
+    val lyricsOffsets: Map<String, String>? = null,
+    val likedPlaylistIds: Set<Long>? = null
 )
 
 object BackupManager {
@@ -68,52 +75,96 @@ object BackupManager {
                 likedTracks = likes,
                 achievements = achievementPrefs,
                 playerPrefs = playerPrefsMap,
-                listeningStats = stats
+                listeningStats = stats,
+                preferenceTypes = mapOf(
+                    "achievements_prefs" to BackupPreferenceValues.types(achievementPrefs),
+                    "player_state" to BackupPreferenceValues.types(playerPrefsMap),
+                ),
+                folders = AppDatabase.getDatabase(context).folderDao().getAllFolders().first(),
+                itemMetas = AppDatabase.getDatabase(context).folderDao().getAllItemMetas().first(),
+                trims = db.getAllTrackTrims(),
+                lyricsOffsets = context.getSharedPreferences("lyrics_offsets", Context.MODE_PRIVATE).all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap(),
+                likedPlaylistIds = LikeRepository.likedPlaylists.value
             )
 
             val jsonString = gson.toJson(backupData)
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(jsonString.toByteArray())
-            }
+            writeBackupOutput(context.contentResolver.openOutputStream(uri), jsonString)
         }
     }
 
     suspend fun restoreBackup(context: Context, uri: Uri) {
         withContext(Dispatchers.IO) {
-            val db = AppDatabase.getDatabase(context).downloadDao()
+            val database = AppDatabase.getDatabase(context)
+            val db = database.downloadDao()
             val contentResolver = context.contentResolver
 
             val jsonString = contentResolver.openInputStream(uri)?.use { inputStream ->
                 BufferedReader(InputStreamReader(inputStream)).readText()
             } ?: throw Exception(context.getString(R.string.error_backup_read))
 
+            val root = com.google.gson.JsonParser.parseString(jsonString).asJsonObject
+            validateBackupStructure(root)
             val data: FullBackupData = gson.fromJson(jsonString, FullBackupData::class.java)
+            val achievements = BackupPreferenceValues.decode("achievements_prefs", root.getAsJsonObject("achievements"), data.preferenceTypes?.get("achievements_prefs").orEmpty())
+            val playerPrefs = BackupPreferenceValues.decode("player_state", root.getAsJsonObject("playerPrefs"), data.preferenceTypes?.get("player_state").orEmpty())
 
-            // Tracks
-            data.localTracks.forEach { db.insertTrack(it) }
+            val statsChanged = database.withTransaction {
+                // Tracks
+                data.localTracks.forEach { db.insertTrack(it) }
 
-            // Playlists
-            data.localPlaylists.forEach { db.insertPlaylist(it) }
+                // Playlists
+                data.localPlaylists.forEach { db.insertPlaylist(it) }
 
-            // Refs
-            data.playlistRefs.forEach { db.insertPlaylistTrackRef(it) }
+                // Refs
+                data.playlistRefs.forEach { db.insertPlaylistTrackRef(it) }
 
-            // Artists
-            data.savedArtists.forEach { db.insertArtist(it) }
+                // Artists
+                data.savedArtists.forEach { db.insertArtist(it) }
 
-            // History
-            data.history.forEach { db.insertHistory(it) }
+                // History
+                data.history.forEach { db.insertHistory(it) }
 
-            val stats = data.listeningStats.orEmpty().map { it.copy(id = 0) }
-            if (stats.isNotEmpty() && db.insertStatsEvents(stats).any { it >= 0 }) {
-                ListeningStatsRepository.onStatsChanged()
+                val foldersDao = database.folderDao()
+                val existingFolders = RepeatRestore.foldersByContent(foldersDao.getAllFolders().first())
+                val remapped = mutableMapOf<Long, Long>()
+                val remaining = data.folders.orEmpty().toMutableList()
+                while (remaining.isNotEmpty()) {
+                    val ready = remaining.filter { it.parentFolderId == null || remapped.containsKey(it.parentFolderId) }
+                    require(ready.isNotEmpty()) { "Invalid backup folder hierarchy" }
+                    for (folder in ready) {
+                        val wanted = folder.copy(id = 0, parentFolderId = folder.parentFolderId?.let { remapped.getValue(it) })
+                        remapped[folder.id] = existingFolders[wanted]?.removeFirstOrNull() ?: foldersDao.insertFolder(wanted)
+                        remaining.remove(folder)
+                    }
+                }
+                data.itemMetas.orEmpty().forEach { meta ->
+                    foldersDao.upsertItemMeta(meta.copy(folderId = meta.folderId?.let { remapped[it] }))
+                }
+                data.trims.orEmpty().forEach { db.putTrackTrim(it) }
+
+                val stats = data.listeningStats.orEmpty().let { saved ->
+                    val oldest = saved.minOfOrNull { it.timestamp }
+                    RepeatRestore.missingListens(saved, if (oldest == null) emptyList() else db.getEventsAfter(oldest))
+                }
+                stats.isNotEmpty() && db.insertStatsEvents(stats).any { it >= 0 }
             }
+            if (statsChanged) ListeningStatsRepository.onStatsChanged()
 
             LikeRepository.replaceAllLikes(data.likedTracks)
 
+            data.lyricsOffsets?.let { offsets ->
+                val editor = context.getSharedPreferences("lyrics_offsets", Context.MODE_PRIVATE).edit()
+                offsets.forEach { (key, value) -> editor.putString(key, value) }
+                check(editor.commit()) { "Cannot restore lyrics offsets" }
+                LyricsOffsetRepository.invalidate()
+            }
+            TrackTrimRepository.invalidate()
+            data.likedPlaylistIds?.let { LikeRepository.restorePlaylistLikes(it) }
+
             // 4. Restoration of Preferences
-            restorePrefs(context, "achievements_prefs", data.achievements)
-            restorePrefs(context, "player_state", data.playerPrefs)
+            restorePrefs(context, "achievements_prefs", achievements)
+            restorePrefs(context, "player_state", playerPrefs)
+            com.alananasss.kittytune.data.translation.TranslationSettings.reload()
 
             // 5. Re-initializing managers to take changes into account. The library
             // is notified too: without it the restored playlists kept showing the
@@ -138,19 +189,9 @@ object BackupManager {
                     val set = value.mapNotNull { it?.toString() }.toSet()
                     editor.putStringSet(key, set)
                 }
-                is Number -> {
-                    when {
-                        key.startsWith("time_") || key == "last_position" -> {
-                            editor.putLong(key, value.toLong())
-                        }
-                        key == "font_wdth" || key == "font_slnt" || key == "font_rond" || key == "font_grad" || key == "font_opsz" || key == "lyrics_font_size" -> {
-                            editor.putFloat(key, value.toFloat())
-                        }
-                        else -> {
-                            editor.putInt(key, value.toInt())
-                        }
-                    }
-                }
+                is Long -> editor.putLong(key, value)
+                is Float -> editor.putFloat(key, value)
+                is Int -> editor.putInt(key, value)
             }
         }
         editor.commit()

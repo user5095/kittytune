@@ -12,11 +12,13 @@ import com.alananasss.kittytune.ui.icons.Icon
     import androidx.compose.ui.Modifier
     import androidx.compose.ui.res.stringResource
     import androidx.compose.ui.text.style.TextOverflow
+    import androidx.compose.ui.unit.dp
     import androidx.lifecycle.viewmodel.compose.viewModel
     import com.alananasss.kittytune.R
 import com.alananasss.kittytune.ui.common.HapticKind
 import com.alananasss.kittytune.ui.common.hapticAction
 import com.alananasss.kittytune.ui.common.hapticClickable
+    import com.alananasss.kittytune.ui.track.GroupedUserListShimmer
     import com.alananasss.kittytune.ui.track.UserList // importing userlist from trackdetailscreen
     import kotlinx.coroutines.launch
 
@@ -43,6 +45,7 @@ import com.alananasss.kittytune.ui.common.hapticClickable
         Scaffold(
             topBar = {
                 TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                     title = { Text(stringResource(R.string.menu_details), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     navigationIcon = {
                         FilledTonalIconButton(
@@ -60,7 +63,7 @@ import com.alananasss.kittytune.ui.common.hapticClickable
             }
         ) { innerPadding ->
             Column(modifier = Modifier.padding(innerPadding)) {
-                TabRow(selectedTabIndex = pagerState.currentPage) {
+                TabRow(selectedTabIndex = pagerState.currentPage, containerColor = MaterialTheme.colorScheme.background) {
                     tabs.forEachIndexed { index, title ->
                         Tab(
                             selected = pagerState.currentPage == index,
@@ -72,18 +75,26 @@ import com.alananasss.kittytune.ui.common.hapticClickable
 
                 HorizontalPager(state = pagerState) { page ->
                     when (page) {
-                        0 -> UserList(
-                            users = viewModel.likers,
-                            onNavigate = onNavigate,
-                            onLoadMore = { viewModel.loadMoreLikers() }, // wiring here
-                            isLoadingMore = viewModel.isLikersLoadingMore // and here
-                        )
-                        1 -> UserList(
-                            users = viewModel.reposters,
-                            onNavigate = onNavigate,
-                            onLoadMore = { viewModel.loadMoreReposters() }, // wiring here
-                            isLoadingMore = viewModel.isRepostersLoadingMore // and here
-                        )
+                        0 -> if (viewModel.isLoading && viewModel.likers.isEmpty()) {
+                            GroupedUserListShimmer(horizontalPadding = 16.dp)
+                        } else {
+                            UserList(
+                                users = viewModel.likers,
+                                onNavigate = onNavigate,
+                                onLoadMore = { viewModel.loadMoreLikers() }, // wiring here
+                                isLoadingMore = viewModel.isLikersLoadingMore // and here
+                            )
+                        }
+                        1 -> if (viewModel.isLoading && viewModel.reposters.isEmpty()) {
+                            GroupedUserListShimmer(horizontalPadding = 16.dp)
+                        } else {
+                            UserList(
+                                users = viewModel.reposters,
+                                onNavigate = onNavigate,
+                                onLoadMore = { viewModel.loadMoreReposters() }, // wiring here
+                                isLoadingMore = viewModel.isRepostersLoadingMore // and here
+                            )
+                        }
                     }
                 }
             }

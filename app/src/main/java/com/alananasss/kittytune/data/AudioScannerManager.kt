@@ -12,15 +12,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicBoolean
 
 object AudioScannerManager {
     private const val TAG = "AudioScannerManager"
 
     private val scanScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val scanMutex = Mutex()
-    private val isRunning = AtomicBoolean(false)
-    private var hasPendingWork = AtomicBoolean(false)
+    private val scanRequests = PendingScanRequests()
 
     // true if kittytune_audio_dsp.so has loaded. Otherwise JNI calls throw UnsatisfiedLinkError
     // (an Error, not an Exception - catch(e: Exception) does NOT catch it and would kill the scanning coroutine).
@@ -36,19 +34,15 @@ object AudioScannerManager {
     }
 
     fun scanDownloadedTracks(context: Context) {
-        hasPendingWork.set(true)
-        if (isRunning.compareAndSet(false, true)) {
-            scanScope.launch {
+        if (!scanRequests.request()) return
+        scanScope.launch {
+            do {
                 try {
-                    while (hasPendingWork.getAndSet(false)) {
-                        scanMutex.withLock {
-                            processUnscannedTracks(context.applicationContext)
-                        }
-                    }
-                } finally {
-                    isRunning.set(false)
+                    scanMutex.withLock { processUnscannedTracks(context.applicationContext) }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Loudness scan failed", e)
                 }
-            }
+            } while (scanRequests.complete())
         }
     }
 
@@ -134,10 +128,17 @@ object AudioScannerManager {
             decoder.configure(extractor.getTrackFormat(audioTrackIndex), null, null, 0)
             decoder.start()
 
-            nativeHandle = nativeCreateAnalyzer(channels, sampleRate)
-            if (nativeHandle == 0L) {
-                Log.e(TAG, "Failed to create native audio analyzer for track ${track.id}")
-                return@withContext
+            val analyzerFormat = DecodedAudioFormat()
+            fun configureAnalyzer(format: MediaFormat) {
+                val rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE, sampleRate)
+                val count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT, channels)
+                analyzerFormat.accept(rate, count)
+                channels = count
+                sampleRate = rate
+                if (nativeHandle == 0L) {
+                    nativeHandle = nativeCreateAnalyzer(channels, sampleRate)
+                    check(nativeHandle != 0L) { "Failed to create native audio analyzer" }
+                }
             }
 
             val bufferInfo = MediaCodec.BufferInfo()
@@ -165,13 +166,14 @@ object AudioScannerManager {
                     outIndex >= 0 -> {
                         val outputBuffer = decoder.getOutputBuffer(outIndex)
                         if (outputBuffer != null && bufferInfo.size > 0) {
+                            if (nativeHandle == 0L) configureAnalyzer(decoder.outputFormat)
                             val numFrames = bufferInfo.size / (channels * 2)
                             if (numFrames > 0) {
                                 val requiredSize = numFrames * channels
                                 if (localFloatBuffer.size < requiredSize) {
                                     localFloatBuffer = FloatArray(requiredSize)
                                 }
-                                val shortBuf = outputBuffer.duplicate()
+                                val shortBuf = decodedPcm16(outputBuffer, bufferInfo.offset, bufferInfo.size)
                                 shortBuf.position(bufferInfo.offset)
                                 shortBuf.limit(bufferInfo.offset + bufferInfo.size)
                                 for (i in 0 until requiredSize) {
@@ -188,12 +190,15 @@ object AudioScannerManager {
                         }
                     }
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val newFormat = decoder.outputFormat
-                        channels = newFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT, channels)
-                        sampleRate = newFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE, sampleRate)
+                        configureAnalyzer(decoder.outputFormat)
                     }
                     outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {}
                 }
+            }
+
+            if (nativeHandle == 0L) {
+                Log.w(TAG, "Track ${track.id} produced no decoded audio format")
+                return@withContext
             }
 
             val lufs = nativeGetAnalyzedLoudness(nativeHandle)
@@ -201,7 +206,7 @@ object AudioScannerManager {
 
             if (lufs > -70f) {
                 val updated = track.copy(lufs = lufs, truePeak = truePeak)
-                dao.updateTrack(updated)
+                dao.updateTrackLoudness(track.id, lufs, truePeak)
                 rememberLoudness(updated)
                 Log.d(TAG, "Successfully scanned track ${track.id}: LUFS=${"%.1f".format(lufs)}, TP=${"%.1f".format(truePeak)} dB")
             } else {

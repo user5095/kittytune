@@ -1,5 +1,6 @@
 package com.alananasss.kittytune.data.sync
 
+import com.alananasss.kittytune.data.playbackWindowStart
 import com.alananasss.kittytune.KittyTuneApp
 import android.content.Context
 import com.alananasss.kittytune.domain.SafeTrackListAdapter
@@ -59,6 +60,9 @@ data class PlaybackSnapshot(
     @SerializedName("sleepTimerEndOfTrack") val sleepTimerEndOfTrack: Boolean? = null,
     @SerializedName("durationMs") val durationMs: Long? = null,
     @SerializedName("aiVerdict") val aiVerdict: ConnectAiVerdict? = null,
+    // Older renderers omit both fields. A null flag means pitch commands are unsupported.
+    @SerializedName("pitchEnabled") val pitchEnabled: Boolean? = null,
+    @SerializedName("fixedPitch") val fixedPitch: Float? = null,
 ) {
     val currentTrack: Track? get() = (queue as? List<*>)?.getOrNull(currentIndex) as? Track
     val playbackDurationMs: Long? get() = durationMs?.takeIf { it > 0L }
@@ -89,8 +93,22 @@ object SyncPlayback {
         get() = prefs.getBoolean("playback_sync_enabled", true)
         set(value) { prefs.edit().putBoolean("playback_sync_enabled", value).apply(); ConnectManager.setEnabled(value) }
 
+    @Volatile private var adopting = false
+
     /** A deliberate local playback action takes ownership back from a peer. */
-    @Synchronized fun claimLocal() { localOwner = true }
+    @Synchronized fun claimLocal() { if (!adopting) localOwner = true }
+
+    /**
+     * Runs [load], which puts a peer's register into the local player, without taking it over. Loading it
+     * goes through the same calls as a deliberate play, and their [claimLocal] made this device publish the
+     * peer's queue again as its own with a fresh time. A copy left over from the last sync (no register is
+     * exchanged while a live link is up) then beat the peer's real, older-stamped state, and the peer jumped
+     * back to that track the next time it was opened. Ownership returns with the next deliberate action.
+     */
+    fun <T> adopt(load: () -> T): T {
+        synchronized(this) { adopting = true; localOwner = false }
+        try { return load() } finally { synchronized(this) { localOwner = false; adopting = false } }
+    }
 
     @Synchronized
     fun publish(queue: List<Track>, currentIndex: Int, positionMs: Long, isPlaying: Boolean,
@@ -98,21 +116,18 @@ object SyncPlayback {
                 isYourMixActive: Boolean? = null, speed: Float? = null,
                 sleepTimerRemainingMs: Long? = null, sleepTimerEndOfTrack: Boolean? = null): PlaybackSnapshot? {
         if (!enabled || !localOwner || queue.isEmpty() || currentIndex !in queue.indices) return null
-        // Never publish a queue containing maps or any other non-Track value.
-        val cleanQueue = (queue as? List<*>)?.filterIsInstance<Track>() ?: return null
-        if (cleanQueue.isEmpty() || currentIndex !in cleanQueue.indices) return null
-        val start = if (cleanQueue.size > MAX_QUEUE)
-            (currentIndex - MAX_QUEUE / 2).coerceIn(0, cleanQueue.size - MAX_QUEUE) else 0
-        val selectedQueue = cleanQueue.drop(start).take(MAX_QUEUE)
+        // The player supplies an already validated immutable snapshot. Copy
+        // only the transferable window, never the full tail of a long queue.
+        val start = playbackWindowStart(queue.size, currentIndex, MAX_QUEUE)
+        val selectedQueue = queue.subList(start, minOf(queue.size, start + MAX_QUEUE)).toList()
+        if ((selectedQueue as List<*>).any { it !is Track }) return null
         val selectedIndex = currentIndex - start
         val now = System.currentTimeMillis()
         // A snapshot written by an older/minified build can still be sitting in
         // SharedPreferences. Treat it as absent instead of dereferencing its queue.
         val old = _latest.value?.sanitized()?.takeIf(::isValid)
-        val oldQueue = (old?.queue as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
-        val safeSelectedQueue = (selectedQueue as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
-        val queueChanged = old == null || oldQueue.size != safeSelectedQueue.size ||
-            oldQueue.map { it.id } != safeSelectedQueue.map { it.id }
+        val queueChanged = old == null || old.queue.size != selectedQueue.size ||
+            selectedQueue.indices.any { old.queue[it].id != selectedQueue[it].id }
         val changed = old == null || old.deviceId != SyncLog.deviceId || old.currentIndex != selectedIndex ||
             old.isPlaying != isPlaying || old.shuffleEnabled != shuffleEnabled ||
             old.repeatMode != repeatMode || old.isLiked != isLiked ||
@@ -121,8 +136,9 @@ object SyncPlayback {
             (old.sleepTimerRemainingMs == null) != (sleepTimerRemainingMs == null) ||
             queueChanged
         val seeked = old != null && kotlin.math.abs(positionMs - old.projectedPosition(now)) > 2_000L
-        if (!changed && !seeked &&
-            (SyncPeers.isEmpty() || now - lastTransferAtMs < 60_000L)) return old
+        if (shouldKeepExistingSnapshot(changed, seeked, isPlaying, !SyncPeers.isEmpty(), now, lastTransferAtMs)) {
+            return old
+        }
         val snapshot = PlaybackSnapshot(
             deviceId = SyncLog.deviceId,
             updatedAtMs = maxOf(now, (_latest.value?.updatedAtMs ?: 0L) + 1L),
@@ -186,3 +202,16 @@ object SyncPlayback {
             safe.positionMs >= 0L && safe.updatedAtMs > 0L
     }.getOrDefault(false)
 }
+
+/**
+ * Skips republishing when nothing changed and nothing paused needs a periodic position refresh;
+ * otherwise an idle paused player stamps its stale queue with a fresh timestamp on launch or after 60 s.
+ */
+internal fun shouldKeepExistingSnapshot(
+    changed: Boolean,
+    seeked: Boolean,
+    isPlaying: Boolean,
+    hasPeers: Boolean,
+    nowMs: Long,
+    lastTransferAtMs: Long,
+): Boolean = !changed && !seeked && (!isPlaying || !hasPeers || nowMs - lastTransferAtMs < 60_000L)

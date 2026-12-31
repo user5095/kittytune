@@ -1,6 +1,11 @@
 package com.alananasss.kittytune.ui.player
 
 import androidx.compose.foundation.clickable
+import com.alananasss.kittytune.ui.player.cover.MusicVideoBackground
+import com.alananasss.kittytune.ui.player.cover.rememberMusicVideo
+import com.alananasss.kittytune.ui.player.lyrics.lyricsSwitchTransitionSpec
+import com.alananasss.kittytune.ui.common.EmojiImage
+import com.alananasss.kittytune.ui.common.EmojiText
 import com.alananasss.kittytune.ui.common.HapticKind
 import com.alananasss.kittytune.ui.common.hapticAction
 import com.alananasss.kittytune.ui.common.rememberAppHaptics
@@ -122,6 +127,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.withFrameMillis
 import kotlin.math.*
+import com.alananasss.kittytune.ui.player.audio.drivePosition
+import com.alananasss.kittytune.ui.player.audio.driveValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import android.view.ViewConfiguration
@@ -724,8 +731,13 @@ fun PlainLyricsView(
     showControls: Boolean = true,
     isFullScreen: Boolean = false,
     isSidebar: Boolean = false,
+    plainTextOverride: String? = viewModel.rawPlainLyrics,
 ) {
-    val text = viewModel.rawPlainLyrics ?: stringResource(R.string.lyrics_no_data)
+    val rawText = plainTextOverride
+    val hideSectionTags = viewModel.hidePlainSectionTags
+    val text = remember(rawText, hideSectionTags) {
+        rawText?.let { LyricsUtils.formatPlainLyricsForDisplay(it, hideSectionTags) } ?: ""
+    }.ifEmpty { stringResource(R.string.lyrics_no_data) }
     val clipboardManager = LocalClipboardManager.current
 
     val fontSize = viewModel.fontSizeFor(isFullScreen, isSidebar)
@@ -750,7 +762,7 @@ fun PlainLyricsView(
         else -> 16.dp
     }
 
-    val lines = remember(text) { text.split("\n").map { LyricsUtils.decodeHtmlEntities(it) } }
+    val lines = remember(text) { text.split("\n") }
 
     val fadeBrush = remember {
         Brush.verticalGradient(
@@ -775,18 +787,21 @@ fun PlainLyricsView(
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
             items(items = lines) { line ->
-                Text(
-                    text = line,
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = fontSize.sp,
-                        lineHeight = (fontSize * 1.4).sp,
-                        fontFamily = lyricsFontFamily
-                    ),
-                    color = Color.White.copy(alpha = 0.9f),
-                    textAlign = alignment,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = line,
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = fontSize.sp,
+                            lineHeight = (fontSize * 1.4).sp,
+                            fontFamily = lyricsFontFamily
+                        ),
+                        color = Color.White.copy(alpha = 0.9f),
+                        textAlign = alignment,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    com.alananasss.kittytune.ui.player.lyrics.PlainLineTranslation(viewModel, line, isFullScreen, isSidebar, fontSize, lyricsFontFamily, alignment, Color.White.copy(alpha = 0.7f))
+                }
             }
         }
 
@@ -818,19 +833,37 @@ fun InlineLyricsContent(
     isFullScreen: Boolean = false,
     isSidebar: Boolean = false,
 ) {
-    if (viewModel.lyricsLines.isNotEmpty()) {
-        com.alananasss.kittytune.ui.player.lyrics.LyricsEnhancedView(
-            viewModel = viewModel,
-            isFullScreen = isFullScreen,
-            isSidebar = isSidebar,
-        )
-    } else {
-        PlainLyricsView(
-            viewModel = viewModel,
-            showControls = false,
-            isFullScreen = isFullScreen,
-            isSidebar = isSidebar,
-        )
+    val snapshot = com.alananasss.kittytune.ui.player.lyrics.rememberSettledLyricsSnapshot(
+        trackKey = viewModel.uiCurrentTrack?.let { "${it.source}:${it.id}" },
+        lines = viewModel.lyricsLines.toList(),
+        plainText = viewModel.rawPlainLyrics,
+        isLoading = viewModel.isLyricsLoading,
+        revision = viewModel.lyricsRevision,
+    )
+    AnimatedContent(
+        targetState = snapshot,
+        transitionSpec = { lyricsSwitchTransitionSpec() },
+        contentKey = { "${it.trackKey}_${it.hasContent}_${it.isLoading}_${it.revision}" },
+        label = "inlineLyricsSwitch",
+        modifier = Modifier.fillMaxSize(),
+    ) { snap ->
+        if (snap.lines.isNotEmpty()) {
+            com.alananasss.kittytune.ui.player.lyrics.LyricsEnhancedView(
+                viewModel = viewModel,
+                isFullScreen = isFullScreen,
+                isSidebar = isSidebar,
+                linesOverride = snap.lines,
+                trackKeyOverride = snap.trackKey,
+            )
+        } else {
+            PlainLyricsView(
+                viewModel = viewModel,
+                showControls = false,
+                isFullScreen = isFullScreen,
+                isSidebar = isSidebar,
+                plainTextOverride = snap.plainText,
+            )
+        }
     }
 }
 
@@ -1033,7 +1066,8 @@ fun NewPlayerScreen(
     }
     val backgroundStyle = viewModel.fullPlayerBgStyle
     val fadeUiEnabled by prefs.getAnimatedCoversFadeUiFlow().collectAsState(initial = prefs.getAnimatedCoversFadeUiEnabled())
-    val backdropAnimatedUrl = if (fadeUiEnabled) {
+    val musicVideo = rememberMusicVideo(viewModel, covered = viewModel.showLyricsSheet || viewModel.showNightScreen)
+    val backdropAnimatedUrl = if (fadeUiEnabled && !musicVideo.isShowing) {
         viewModel.currentAnimatedCoverTallUrl ?: viewModel.currentAnimatedCoverUrl
     } else null
     var showLyricsButtonEnabled by remember { mutableStateOf(prefs.getShowLyricsButtonEnabled()) }
@@ -1199,7 +1233,7 @@ fun NewPlayerScreen(
                     artworkUrl = track.fullResArtwork,
                     modifier = Modifier.fillMaxSize(),
                     motionSuppressed = viewModel.showNightScreen,
-                    animate = viewModel.uiIsPlaying
+                    animate = viewModel.uiIsPlaying && !musicVideo.isShowing
                 ) {
                     AsyncImage(
                         model = track.fullResArtwork,
@@ -1231,6 +1265,11 @@ fun NewPlayerScreen(
                 )
             }
         }
+        MusicVideoBackground(
+            musicVideo,
+            viewModel,
+            scrim = if (isBlurMode) Color.Black else MaterialTheme.colorScheme.background,
+        )
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val windowSizeInfo = rememberWindowSizeInfo(maxWidth, maxHeight)
@@ -1754,18 +1793,21 @@ fun NewPlayerScreen(
 
                                 if (viewModel.isYourMixActive) {
                                     Spacer(Modifier.width(4.dp))
+                                    // Fills before the wave moves on, then the next track starts empty again.
+                                    val dislike = com.alananasss.kittytune.ui.common.rememberDislikeFill(viewModel.uiCurrentTrack?.id)
                                     IconButton(
                                         onClick = {
                                             view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
-                                            viewModel.dislikeCurrentTrackInMix()
+                                            dislike.press { viewModel.dislikeCurrentTrackInMix() }
                                         },
                                         modifier = Modifier.size(44.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.ThumbDown,
+                                        com.alananasss.kittytune.ui.common.DislikeFillIcon(
+                                            fill = dislike,
                                             contentDescription = stringResource(R.string.mix_dislike),
                                             tint = iconTint.copy(alpha = 0.8f),
-                                            modifier = Modifier.size(26.dp)
+                                            fillTint = (iconTint.copy(alpha = 0.8f)).copy(alpha = 1f),
+                                            size = 26.dp,
                                         )
                                     }
                                 }
@@ -1774,23 +1816,10 @@ fun NewPlayerScreen(
                     }
                     Spacer(modifier = Modifier.height(detailsToProgressGap))
 
-                    // Memoised + observed: a synchronous SharedPreferences read on every
-                    // recomposition of this scope is pure overhead for a debug toggle.
-                    var automixDebugOverlayEnabled by remember { mutableStateOf(prefs.getAutomixDebugOverlayEnabled()) }
-                    DisposableEffect(Unit) {
-                        val sp = context.getSharedPreferences("player_state", Context.MODE_PRIVATE)
-                        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                            if (key == PlayerPreferences.KEY_AUTOMIX_DEBUG_OVERLAY || key == PlayerPreferences.KEY_AUTOMIX_ENABLED) {
-                                automixDebugOverlayEnabled = prefs.getAutomixDebugOverlayEnabled()
-                            }
-                        }
-                        sp.registerOnSharedPreferenceChangeListener(listener)
-                        onDispose { sp.unregisterOnSharedPreferenceChangeListener(listener) }
-                    }
-                    if (automixDebugOverlayEnabled) {
-                        com.alananasss.kittytune.ui.player.automix.AutomixDebugOverlay(
-                            currentPosition = { viewModel.uiCurrentPosition }
-                        )
+                    // Automix: a pill while it is on, opening its sheet; it replaces the developer HUD that sat over the
+                    // player (desktop tester's list, 75).
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        com.alananasss.kittytune.ui.player.automix.AutomixChip(viewModel, contentColor = mainContentColor, modifier = Modifier.padding(bottom = 6.dp))
                     }
 
                     // The "show codec on player" chip: what is actually playing, live
@@ -1954,6 +1983,7 @@ fun PlayerHeader(
 
 data class DockOptionItem(val icon: ImageVector, val text: String, val id: String = "", val onClick: () -> Unit)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SelectArtistDialog(viewModel: PlayerViewModel) {
     val track = viewModel.selectedArtistDialogTrack
@@ -1971,28 +2001,55 @@ fun SelectArtistDialog(viewModel: PlayerViewModel) {
         )
     if (artistsList.isEmpty()) return
 
-    AlertDialog(
+    com.alananasss.kittytune.ui.common.KittyModalBottomSheet(
         onDismissRequest = { viewModel.dismissSelectArtistDialog() },
-        title = { Text(stringResource(R.string.select_artist_title)) },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-            ) {
-                artistsList.forEach { artist ->
-                    ArtistPickerRow(artist = artist, viewModel = viewModel)
-                }
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 8.dp)
+        ) {
+            if (track != null) {
+                AsyncImage(
+                    model = track.fullResArtwork,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentScale = ContentScale.Crop
+                )
+                Spacer(Modifier.width(14.dp))
             }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = { viewModel.dismissSelectArtistDialog() }, shapes = ButtonDefaults.shapes()) {
-                Text(stringResource(R.string.btn_cancel))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track?.title?.takeIf { it.isNotBlank() }
+                        ?: stringResource(R.string.select_artist_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
-    )
+        Spacer(Modifier.height(8.dp))
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+        ) {
+            artistsList.forEach { artist ->
+                ArtistPickerRow(artist = artist, viewModel = viewModel)
+            }
+        }
+        Spacer(Modifier.height(32.dp))
+    }
 }
 
 @Composable
@@ -2000,11 +2057,24 @@ private fun ArtistPickerRow(
     artist: com.alananasss.kittytune.data.spotify.SpotifyArtistRef,
     viewModel: PlayerViewModel
 ) {
-    val avatar by produceState(artist.avatarUrl, artist.id) {
-        if (value.isNullOrBlank() && artist.id.isNotBlank()) {
-            value = runCatching {
-                com.alananasss.kittytune.data.spotify.SpotifyRepository.getArtistAvatar(artist.id)
-            }.getOrNull()
+    val avatar by produceState(artist.avatarUrl, artist.id, artist.name) {
+        if (value.isNullOrBlank()) {
+            val isNonSpotifyId = artist.id.startsWith("sc:") ||
+                artist.id.startsWith("vk:") ||
+                artist.id.startsWith("deezer:") ||
+                artist.id.startsWith("tidal:") ||
+                artist.id.startsWith("qobuz:")
+            value = if (artist.id.isNotBlank() && !isNonSpotifyId) {
+                runCatching {
+                    com.alananasss.kittytune.data.spotify.SpotifyRepository.getArtistAvatar(artist.id)
+                }.getOrNull()
+            } else if (artist.name.isNotBlank()) {
+                runCatching {
+                    viewModel.resolveArtistAvatar(artist.name)
+                }.getOrNull()
+            } else {
+                null
+            }
         }
     }
 
@@ -2012,27 +2082,33 @@ private fun ArtistPickerRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(14.dp))
             .hapticClickable {
                 viewModel.onArtistSelected(artist)
             }
-            .padding(8.dp)
+            .padding(horizontal = 8.dp, vertical = 10.dp)
     ) {
         AsyncImage(
             model = avatar ?: R.drawable.ic_default_user_artwork_placeholder_round,
             contentDescription = null,
             modifier = Modifier
-                .size(44.dp)
+                .size(48.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentScale = ContentScale.Crop
         )
-        Spacer(Modifier.width(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Spacer(Modifier.width(14.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
             Text(
                 text = artist.name,
                 style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             if (artist.verified) {
                 Spacer(Modifier.width(4.dp))
@@ -2044,6 +2120,13 @@ private fun ArtistPickerRow(
                 )
             }
         }
+        Spacer(Modifier.width(8.dp))
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
     }
 }
 
@@ -2514,7 +2597,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                 )
             }
         }
-        if (!isLocalFile && track.source != "youtube" && !isSpotify) {
+        if (track.hasSoundCloudComments()) {
             add(
                 DockOptionItem(
                     Icons.AutoMirrored.Rounded.Comment,
@@ -2574,7 +2657,7 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
             }
         )
         add(DockOptionItem(Icons.Default.Add, stringResource(R.string.menu_add_playlist), id = "add_playlist") {
-            viewModel.showMenuSheet = false; viewModel.showAddToPlaylistSheet = true
+            viewModel.startAddToPlaylist(track)
         })
 
         val albumId = track.publisherMetadata?.albumId ?: track.publisherMetadata?.releaseTitle
@@ -2628,6 +2711,27 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                     stringResource(R.string.share_card_title),
                     id = "share_card"
                 ) { viewModel.openShareCard(track) })
+            val trackLink = track.permalinkUrl?.takeIf { it.contains("soundcloud.com") }
+            if (trackLink != null && com.alananasss.kittytune.data.messages.messagingAvailable(viewModel.currentUserId)) {
+                add(
+                    DockOptionItem(
+                        Icons.AutoMirrored.Rounded.Send,
+                        stringResource(R.string.messages_send_in_message),
+                        id = "send_message",
+                    ) {
+                        viewModel.showMenuSheet = false
+                        com.alananasss.kittytune.ui.messages.MessageShare.open(
+                            com.alananasss.kittytune.ui.messages.ShareInMessage(
+                                title = track.title.orEmpty(),
+                                subtitle = track.user?.username,
+                                artworkUrl = track.fullResArtwork,
+                                link = trackLink,
+                                shareable = com.alananasss.kittytune.ui.share.ShareLink.shareableOf(track),
+                            )
+                        )
+                    }
+                )
+            }
         }
         if (viewModel.menuContextPlaylistId != null && trackRemovalMethod.isRemovalAllowed) {
             add(
@@ -2670,6 +2774,16 @@ fun MenuSheetContent(viewModel: PlayerViewModel) {
                 })
             // Only for the track that is playing: the editor's whole method is "listen, mark here", so it
             // needs a playhead to mark from (issue #33).
+            add(
+                DockOptionItem(
+                    Icons.Rounded.Alarm,
+                    stringResource(R.string.alarm_wake_up_with),
+                    id = "alarm"
+                ) {
+                    viewModel.showMenuSheet = false
+                    com.alananasss.kittytune.data.alarm.AlarmCenter.draftSource.value = com.alananasss.kittytune.ui.alarm.AlarmLibrary.source(track)
+                    viewModel.navigateToPlaylistId = "alarms"
+                })
             add(
                 DockOptionItem(
                     Icons.Rounded.ContentCut,
@@ -2956,10 +3070,15 @@ fun ChoosePlaylistContent(
     val context = LocalContext.current
     var showCreateInput by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
+    var holding by remember(singleTrack?.id) { mutableStateOf(emptySet<Long>()) }
+    LaunchedEffect(singleTrack?.id, bulkTracks == null) {
+        if (singleTrack != null && bulkTracks == null) holding = DownloadManager.playlistsHolding(singleTrack.id)
+    }
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
         Text(
-            if (bulkTracks != null) stringResource(
-                R.string.add_to_playlist_title_multi,
+            if (bulkTracks != null) pluralStringResource(
+                R.plurals.add_to_playlist_title_multi,
+                bulkTracks.size,
                 bulkTracks.size
             ) else stringResource(R.string.add_to_playlist_title_single),
             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
@@ -3065,10 +3184,21 @@ fun ChoosePlaylistContent(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            stringResource(R.string.playlist_num_tracks, playlist.trackCount),
+                            pluralStringResource(R.plurals.playlist_num_tracks, playlist.trackCount, playlist.trackCount),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    if (bulkTracks == null && singleTrack != null && playlist.id in holding) {
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = stringResource(R.string.playlist_already_added),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        TextButton(onClick = hapticAction(HapticKind.UI) {
+                            viewModel.removeFromPlaylist(playlist.id, singleTrack)
+                            holding = holding - playlist.id
+                        }) { Text(stringResource(R.string.menu_remove)) }
                     }
                     if (isBulkTransfer) {
                         Icon(
@@ -3327,7 +3457,7 @@ fun TrackSelectionContent(
                                 Icon(Icons.Default.Add, null)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = stringResource(R.string.btn_add_selected_tracks, selectedCount),
+                                    text = pluralStringResource(R.plurals.btn_add_selected_tracks, selectedCount, selectedCount),
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                                 )
                             }
@@ -3395,7 +3525,7 @@ fun TrackSelectionContent(
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         text = com.alananasss.kittytune.utils.makeTimeString(trackDuration),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                                     )
                                 }
@@ -3591,7 +3721,7 @@ fun TrackSelectionContent(
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = com.alananasss.kittytune.utils.makeTimeString(trackDuration),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                         )
                     }
@@ -3617,7 +3747,7 @@ fun TrackSelectionContent(
             Icon(Icons.Default.Add, null)
             Spacer(Modifier.width(8.dp))
             Text(
-                text = stringResource(R.string.btn_add_selected_tracks, selectedCount),
+                text = pluralStringResource(R.plurals.btn_add_selected_tracks, selectedCount, selectedCount),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
             )
         }
@@ -4179,14 +4309,14 @@ private fun ClassicPlayerProgress(viewModel: PlayerViewModel, textColor: Color) 
         ) {
             Text(
                 text = makeTimeString(if (isDragging) dragPosition.toLong() else progressState.value.toLong()),
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = textColor.copy(alpha = 0.7f)
             )
             val showRemaining by prefs.getShowRemainingTimeFlow().collectAsState(initial = prefs.getShowRemainingTime())
             val curPos = if (isDragging) dragPosition.toLong() else progressState.value.toLong()
             Text(
                 text = if (showRemaining) com.alananasss.kittytune.utils.makeRemainingTimeString(curPos, totalDuration.toLong()) else makeTimeString(totalDuration.toLong()),
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = textColor.copy(alpha = 0.7f),
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
@@ -4416,13 +4546,13 @@ fun WaveformPlayerProgress(
         )
     }
 
-    LaunchedEffect(displayedPositionBucket, sortedComments, showCommentsPopup, isDragging) {
+    LaunchedEffect(displayedPositionBucket, sortedComments, showCommentsPopup, isDragging, clip) {
         if (isDragging || !showCommentsPopup || sortedComments.isEmpty()) {
             displayedComment = null
             return@LaunchedEffect
         }
 
-        val currentMs = displayedPositionBucket * 200L
+        val currentMs = songOf(displayedPositionBucket * 200L)
         val current = displayedComment
 
         if (current != null) {
@@ -4789,7 +4919,8 @@ fun WaveformPlayerProgress(
                         text = "${makeTimeString(badgePositionMs)}  |  $durStr",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
                         ),
                         color = Color.White
                     )
@@ -4873,12 +5004,7 @@ private fun FloatingReactionParticle(
                 this.alpha = alpha
             }
     ) {
-        Text(
-            text = reaction.emoji,
-            fontSize = 28.sp,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.align(Alignment.Center)
-        )
+        EmojiImage(reaction.emoji, 32.dp, Modifier.align(Alignment.Center))
         if (!reaction.avatarUrl.isNullOrBlank()) {
             AsyncImage(
                 model = reaction.avatarUrl.replace("large", "small"),
@@ -5176,12 +5302,8 @@ private fun PlayerSlotButton(
 ) {
     val view = LocalView.current
     val currentTrack = viewModel.uiCurrentTrack
-    val isSpotifyCurrent = currentTrack?.let {
-        it.source == "spotify" || it.user?.urn?.startsWith("spotify") == true || it.artists?.isNotEmpty() == true
-    } ?: false
-    val isYoutubeCurrent = currentTrack?.source == "youtube"
 
-    val effectiveSlot = if ((isSpotifyCurrent || isYoutubeCurrent) && slot == PlayerActionButtonSlot.COMMENTS) {
+    val effectiveSlot = if (currentTrack?.hasSoundCloudComments() == false && slot == PlayerActionButtonSlot.COMMENTS) {
         PlayerActionButtonSlot.AUDIO_FX
     } else {
         slot
@@ -5315,7 +5437,10 @@ fun rememberTrackDownloadActive(trackId: Long?): Boolean {
 @Composable
 fun AudioControlDock(viewModel: PlayerViewModel) {
     val view = LocalView.current;
-    val isPrecise = viewModel.isPreciseSpeedEnabled
+    var showSpeedPanel by remember { mutableStateOf(false) }
+    if (showSpeedPanel && viewModel.supportsPitchControl) {
+        SpeedPitchPanel(viewModel) { showSpeedPanel = false }
+    }
     var showRainVolumeDialog by remember { mutableStateOf(false) }
     var showBassBoostDialog by remember { mutableStateOf(false) }
     var showEarrapeDialog by remember { mutableStateOf(false) }
@@ -5430,10 +5555,11 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainer).padding(20.dp)
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.Center,
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -5442,10 +5568,11 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "${viewModel.uiPlaybackSpeed}x",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
+                    MultiplierValue(
+                        label = stringResource(R.string.fx_export_speed),
+                        value = viewModel.uiPlaybackSpeed,
+                        editable = viewModel.supportsPitchControl,
+                        onValue = viewModel::setExactSpeed,
                     )
                     if (viewModel.uiPlaybackSpeed != 1f) {
                         Spacer(Modifier.width(4.dp))
@@ -5463,7 +5590,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         }
                     }
                 }
-                val isPitchActive = viewModel.effectsState.isPitchEnabled;
+                val isPitchActive = viewModel.playbackControls.isPitchEnabled;
                 val pitchContainerColor by animateColorAsState(
                     targetValue = if (isPitchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
                     label = "pitchContainer"
@@ -5472,47 +5599,60 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                     targetValue = if (isPitchActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                     label = "pitchContent"
                 )
-                Surface(
-                    onClick = { viewModel.togglePitchEnabled(!isPitchActive) },
-                    shape = CircleShape,
-                    color = pitchContainerColor,
-                    border = if (isPitchActive) null else BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    ),
-                    contentColor = pitchContentColor
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        enabled = viewModel.supportsPitchControl,
+                                onClick = { viewModel.togglePitchEnabled(!isPitchActive) },
+                        shape = CircleShape,
+                        color = pitchContainerColor,
+                        border = if (isPitchActive) null else BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                        ),
+                        contentColor = pitchContentColor
                     ) {
-                        AnimatedVisibility(visible = isPitchActive) {
-                            Row {
-                                Icon(
-                                    Icons.Default.Check,
-                                    null,
-                                    modifier = Modifier.size(16.dp)
-                                ); Spacer(Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AnimatedVisibility(visible = isPitchActive) {
+                                Row {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        null,
+                                        modifier = Modifier.size(16.dp)
+                                    ); Spacer(Modifier.width(8.dp))
+                                }
+                            }; val pitchLabel = if (isPitchActive && viewModel.playbackControls.fixedPitch != null) {
+                                "${stringResource(R.string.player_pitch)} · ${multiplierText(viewModel.playbackControls.playbackPitch)}"
+                            } else {
+                                stringResource(R.string.player_pitch)
                             }
-                        }; Text(
-                        stringResource(R.string.player_pitch),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold
-                    )
+                            Text(
+                                pitchLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (viewModel.supportsPitchControl) {
+                        IconButton(
+                            onClick = hapticAction(HapticKind.UI) { showSpeedPanel = true },
+                            shapes = IconButtonDefaults.shapes(),
+                        ) {
+                            Icon(Icons.Rounded.Settings, stringResource(R.string.speed_pitch_controls))
+                        }
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp)); Slider(
-            value = viewModel.uiPlaybackSpeed,
-            onValueChange = {
-                if (it != viewModel.uiPlaybackSpeed) view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK); viewModel.setCustomSpeed(
-                it
+            Spacer(Modifier.height(24.dp))
+            SpeedControlSlider(
+                viewModel.uiPlaybackSpeed,
+                if (!viewModel.supportsPitchControl) {
+                    if (viewModel.isPreciseSpeedEnabled) 20 else 10
+                } else viewModel.speedDivisions,
+                viewModel::setExactSpeed,
             )
-            },
-            valueRange = 0.5f..2.0f,
-            steps = if (isPrecise) 29 else 14,
-            modifier = Modifier.fillMaxWidth()
-        )
         }
         Spacer(Modifier.height(20.dp))
         AudioFxPresetsSection(
@@ -5827,12 +5967,12 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         )
                         Spacer(Modifier.height(16.dp))
                         Slider(
-                            value = viewModel.effectsState.bassBoostIntensity,
+                            value = drivePosition(viewModel.effectsState.bassBoostIntensity, 2),
                             onValueChange = {
-                                viewModel.setBassBoostIntensity(it)
+                                viewModel.setBassBoostIntensity(driveValue(it, 2))
                                 if (!viewModel.effectsState.isBassBoostEnabled) viewModel.toggleBassBoost()
                             },
-                            valueRange = 0f..5.0f,
+                            valueRange = 0f..1f,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(Modifier.height(16.dp))
@@ -5845,7 +5985,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - viewModel.effectsState.bassBoostIntensity) < 0.05f
+                            kotlin.math.abs(it.first - viewModel.effectsState.bassBoostIntensity) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -5892,9 +6032,9 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         )
                         Spacer(Modifier.height(16.dp))
                         Slider(
-                            value = viewModel.effectsState.earrapeIntensity,
+                            value = drivePosition(viewModel.effectsState.earrapeIntensity, 3),
                             onValueChange = {
-                                viewModel.setEarrapeIntensity(it)
+                                viewModel.setEarrapeIntensity(driveValue(it, 3))
                                 if (!viewModel.effectsState.isEarrapeEnabled) {
                                     if (!viewModel.hasSeenEarrapeWarning()) {
                                         showEarrapeWarning = true
@@ -5903,7 +6043,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                                     }
                                 }
                             },
-                            valueRange = 0f..5.0f,
+                            valueRange = 0f..1f,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(Modifier.height(16.dp))
@@ -5916,7 +6056,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - viewModel.effectsState.earrapeIntensity) < 0.05f
+                            kotlin.math.abs(it.first - viewModel.effectsState.earrapeIntensity) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6243,7 +6383,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - level) < 0.05f
+                            kotlin.math.abs(it.first - level) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6318,7 +6458,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - level) < 0.05f
+                            kotlin.math.abs(it.first - level) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6415,7 +6555,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - intensity) < 0.1f && kotlin.math.abs(it.second - speed) < 0.1f
+                            kotlin.math.abs(it.first - intensity) < 0.001f && kotlin.math.abs(it.second - speed) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6532,7 +6672,8 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - isolation) < 0.1f && kotlin.math.abs(it.second - reverb) < 0.1f
+                            kotlin.math.abs(it.first - isolation) < 0.001f && kotlin.math.abs(it.second - reverb) < 0.001f &&
+                        abs(rumble - (if (it.first > 0.8f) 0.90f else if (it.first < 0.4f) 0.50f else 0.70f)) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6637,7 +6778,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - width) < 0.08f && kotlin.math.abs(it.second - depth) < 0.08f
+                            kotlin.math.abs(it.first - width) < 0.001f && kotlin.math.abs(it.second - depth) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6736,7 +6877,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - crackles) < 0.08f && kotlin.math.abs(it.second - flutter) < 0.08f
+                            kotlin.math.abs(it.first - crackles) < 0.001f && kotlin.math.abs(it.second - flutter) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6836,7 +6977,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - speed) < 0.08f && kotlin.math.abs(it.second - feedback) < 0.08f
+                            kotlin.math.abs(it.first - speed) < 0.001f && kotlin.math.abs(it.second - feedback) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -6894,9 +7035,10 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         )
                         Spacer(Modifier.height(8.dp))
                         Slider(
-                            value = tone,
+                            value = if (tone < 0.35f) 0f else if (tone < 0.75f) 0.5f else 1f,
+                    steps = 1,
                             onValueChange = {
-                                viewModel.setMegaphoneTone(it)
+                                viewModel.setMegaphoneTone(if (it < 0.25f) 0.05f else if (it < 0.75f) 0.60f else 1f)
                                 if (!viewModel.effectsState.isMegaphoneEnabled) {
                                     viewModel.toggleMegaphone()
                                 }
@@ -6935,7 +7077,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - tone) < 0.08f && kotlin.math.abs(it.second - drive) < 0.08f
+                            kotlin.math.abs(it.first - tone) < 0.001f && kotlin.math.abs(it.second - drive) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7034,7 +7176,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - frequency) < 0.08f && kotlin.math.abs(it.second - mix) < 0.08f
+                            kotlin.math.abs(it.first - frequency) < 0.001f && kotlin.math.abs(it.second - mix) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7131,7 +7273,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - rate) < 0.08f && kotlin.math.abs(it.second - depth) < 0.08f
+                            kotlin.math.abs(it.first - rate) < 0.001f && kotlin.math.abs(it.second - depth) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7226,7 +7368,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - depth) < 0.08f && kotlin.math.abs(it.second - bubbles) < 0.08f
+                            kotlin.math.abs(it.first - depth) < 0.001f && kotlin.math.abs(it.second - bubbles) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7339,7 +7481,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - speed) < 0.08f && kotlin.math.abs(it.second - pattern) < 0.08f
+                            kotlin.math.abs(it.first - speed) < 0.001f && kotlin.math.abs(it.second - pattern) < 0.001f && abs(mix - 0.90f) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7435,7 +7577,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - delayTime) < 0.08f && kotlin.math.abs(it.second - feedback) < 0.08f
+                            kotlin.math.abs(it.first - delayTime) < 0.001f && kotlin.math.abs(it.second - feedback) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7482,8 +7624,8 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                 title = { Text(stringResource(R.string.effect_chiptune)) },
                 text = {
                     Column {
-                        val bits = viewModel.effectsState.chiptuneBits
-                        val sr = viewModel.effectsState.chiptuneSampleRate
+                        val bits = com.alananasss.kittytune.ui.player.audio.chipBitsPosition(viewModel.effectsState.chiptuneBits)
+                        val sr = com.alananasss.kittytune.ui.player.audio.chipRatePosition(viewModel.effectsState.chiptuneSampleRate)
 
                         Text(
                             stringResource(R.string.label_chiptune_bits, (bits * 100).toInt()),
@@ -7493,6 +7635,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         Spacer(Modifier.height(8.dp))
                         Slider(
                             value = bits,
+                    steps = 6,
                             onValueChange = {
                                 viewModel.setChiptuneBits(it)
                                 if (!viewModel.effectsState.isChiptuneEnabled) viewModel.toggleChiptune()
@@ -7510,6 +7653,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                         Spacer(Modifier.height(8.dp))
                         Slider(
                             value = sr,
+                    steps = 12,
                             onValueChange = {
                                 viewModel.setChiptuneSampleRate(it)
                                 if (!viewModel.effectsState.isChiptuneEnabled) viewModel.toggleChiptune()
@@ -7530,7 +7674,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - bits) < 0.08f && kotlin.math.abs(it.second - sr) < 0.08f
+                            kotlin.math.abs(it.first - bits) < 0.001f && kotlin.math.abs(it.second - sr) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7625,7 +7769,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - size) < 0.08f && kotlin.math.abs(it.second - mix) < 0.08f
+                            kotlin.math.abs(it.first - size) < 0.001f && kotlin.math.abs(it.second - mix) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7720,7 +7864,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - speed) < 0.08f && kotlin.math.abs(it.second - depth) < 0.08f
+                            kotlin.math.abs(it.first - speed) < 0.001f && kotlin.math.abs(it.second - depth) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7815,7 +7959,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - warmth) < 0.08f && kotlin.math.abs(it.second - exciter) < 0.08f
+                            kotlin.math.abs(it.first - warmth) < 0.001f && kotlin.math.abs(it.second - exciter) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -7910,7 +8054,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - level) < 0.08f && kotlin.math.abs(it.second - cutoff) < 0.08f
+                            kotlin.math.abs(it.first - level) < 0.001f && kotlin.math.abs(it.second - cutoff) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8005,7 +8149,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - distance) < 0.08f && kotlin.math.abs(it.second - reverb) < 0.08f
+                            kotlin.math.abs(it.first - distance) < 0.001f && kotlin.math.abs(it.second - reverb) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8100,7 +8244,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - age) < 0.08f && kotlin.math.abs(it.second - horn) < 0.08f
+                            kotlin.math.abs(it.first - age) < 0.001f && kotlin.math.abs(it.second - horn) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8195,7 +8339,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - time) < 0.08f && kotlin.math.abs(it.second - fb) < 0.08f
+                            kotlin.math.abs(it.first - time) < 0.001f && kotlin.math.abs(it.second - fb) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8290,7 +8434,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - size) < 0.08f && kotlin.math.abs(it.second - atmosphere) < 0.08f
+                            kotlin.math.abs(it.first - size) < 0.001f && kotlin.math.abs(it.second - atmosphere) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8385,7 +8529,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - drive) < 0.08f && kotlin.math.abs(it.second - hiss) < 0.08f
+                            kotlin.math.abs(it.first - drive) < 0.001f && kotlin.math.abs(it.second - hiss) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8480,7 +8624,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - proximity) < 0.08f && kotlin.math.abs(it.second - air) < 0.08f
+                            kotlin.math.abs(it.first - proximity) < 0.001f && kotlin.math.abs(it.second - air) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -8575,7 +8719,7 @@ fun AudioControlDock(viewModel: PlayerViewModel) {
                             )
                         }
                         val selectedPreset = presets.firstOrNull {
-                            kotlin.math.abs(it.first - cabin) < 0.08f && kotlin.math.abs(it.second - road) < 0.08f
+                            kotlin.math.abs(it.first - cabin) < 0.001f && kotlin.math.abs(it.second - road) < 0.001f
                         }
                         ExpressiveConnectedButtonGroup(
                             options = presets,
@@ -9508,13 +9652,12 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
     val myId = viewModel.currentUserId
     val isGuest = myId == 0L
     val replyingTo = viewModel.replyingToComment
-    var commentText by remember { mutableStateOf("") }
+    val targetTrack = viewModel.selectedTrackForSheet ?: viewModel.uiCurrentTrack
+    var commentText by remember(targetTrack?.id) { viewModel.commentDraft(targetTrack?.id ?: 0L) }
     var commentToDelete by remember { mutableStateOf<Comment?>(null) }
     val commentSort = viewModel.commentSort
     val tabs = remember { CommentSort.values() }
     var isSortMenuExpanded by remember { mutableStateOf(false) }
-
-    val targetTrack = viewModel.selectedTrackForSheet ?: viewModel.uiCurrentTrack
 
     var isViewingReactions by remember { mutableStateOf(false) }
     var selectedReactionTabIndex by remember { mutableIntStateOf(0) }
@@ -9522,6 +9665,7 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
 
     LaunchedEffect(targetTrack?.id) {
         targetTrack?.let {
+            viewModel.bindCommentsComposer(it.id)
             viewModel.loadTrackReactions(it.id)
             viewModel.loadComments(refresh = true, specificTrack = it)
         }
@@ -9547,69 +9691,18 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
         if (replyingTo != null) {
             val username = replyingTo.user?.username ?: ""
             if (username.isNotBlank() && !commentText.startsWith("@$username")) {
-                commentText = "@$username: "
+                commentText = com.alananasss.kittytune.data.network.sanitizeCommentInput("@$username ")
             }
         }
     }
     val isPosting = viewModel.isPostingComment
 
     val organizedComments = remember(comments.toList()) {
-        val list = mutableListOf<Comment>()
-        val alreadyNestedIds = mutableSetOf<Long>()
-        for (c in comments) {
-            c.replies?.forEach { r -> if (r.id > 0) alreadyNestedIds.add(r.id) }
-        }
-        val mentionRegex = Regex("""^@([a-zA-Z0-9_\-\.]+):?""")
-        for (comment in comments) {
-            if (alreadyNestedIds.contains(comment.id)) {
-                continue
-            }
-            if (comment.body.trim().startsWith("@") && list.isNotEmpty()) {
-                val match = mentionRegex.find(comment.body.trim())
-                val targetUser = match?.groupValues?.getOrNull(1)
-                val parentIndex = list.indexOfLast {
-                    it.trackTimestamp == comment.trackTimestamp && (targetUser == null || it.user?.username.equals(targetUser, ignoreCase = true))
-                }.takeIf { it != -1 } ?: list.indexOfLast {
-                    it.trackTimestamp != null && it.trackTimestamp == comment.trackTimestamp
-                }.takeIf { it != -1 } ?: list.indexOfLast {
-                    targetUser != null && it.user?.username.equals(targetUser, ignoreCase = true)
-                }
-
-                if (parentIndex != -1) {
-                    val parent = list[parentIndex]
-                    val existingReplies = parent.replies ?: emptyList()
-                    if (existingReplies.none { it.id == comment.id }) {
-                        list[parentIndex] = parent.copy(replies = existingReplies + comment)
-                    }
-                    continue
-                }
-            }
-            list.add(comment)
-        }
-        list
+        commentRoots(comments)
     }
 
-    if (commentToDelete != null) {
-        AlertDialog(
-            onDismissRequest = { commentToDelete = null },
-            title = { Text(stringResource(R.string.dialog_delete_comment_title)) },
-            text = { Text(stringResource(R.string.dialog_delete_comment_msg)) },
-            confirmButton = {
-                TextButton(onClick = hapticAction(HapticKind.UI) {
-                    viewModel.deleteComment(commentToDelete!!); commentToDelete = null
-                }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text(
-                        stringResource(R.string.btn_delete)
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = hapticAction(HapticKind.UI) {
-                    commentToDelete = null
-                }) { Text(stringResource(R.string.btn_cancel)) }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        )
+    commentToDelete?.let { comment ->
+        DeleteCommentDialog(onConfirm = { viewModel.deleteComment(comment) }, onClose = { commentToDelete = null })
     }
 
     if (isViewingReactions) {
@@ -9644,12 +9737,7 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                             Tab(
                                 selected = safeTabIndex == index,
                                 onClick = hapticAction(HapticKind.UI) { selectedReactionTabIndex = index },
-                                text = {
-                                    Text(
-                                        text = emoji,
-                                        fontSize = 22.sp
-                                    )
-                                }
+                                text = { EmojiImage(emoji, 24.dp) }
                             )
                         }
                     }
@@ -9684,7 +9772,7 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                                 .fillMaxWidth()
                                 .clickable {
                                     val ts = item.timestampSeconds
-                                    val t = viewModel.selectedTrackForSheet
+                                    val t = viewModel.commentPageTrack
                                     if (t != null && t.id != viewModel.uiCurrentTrack?.id) {
                                         viewModel.playTrackAtPosition(t, ts)
                                     } else {
@@ -9794,8 +9882,9 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                         .padding(innerPadding),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
+                    EmojiText(
                         text = stringResource(R.string.player_no_reactions_for_emoji, currentEmoji),
+                        emoji = currentEmoji,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -9852,74 +9941,92 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                     }
                 }
                 Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 16.dp, shadowElevation = 16.dp) {
-                    if (isGuest) {
-                        val loginToCommentMsg = stringResource(R.string.login_to_comment)
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp).height(56.dp).background(
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                RoundedCornerShape(24.dp)
-                            ).hapticClickable { Toast.makeText(context, loginToCommentMsg, Toast.LENGTH_SHORT).show() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = loginToCommentMsg,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.SemiBold
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        CommentActionErrorBanner(
+                            errorMessage = viewModel.commentsActionError,
+                            needsLogin = viewModel.commentsActionErrorNeedsLogin,
+                            onLoginClick = { viewModel.requestLogin() },
+                            onDismiss = { viewModel.clearCommentsActionError() },
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                        )
+                        if (isGuest) {
+                            CommentGuestLoginPill(
+                                onLoginClick = { viewModel.requestLogin() },
+                                modifier = Modifier.padding(16.dp),
                             )
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.Bottom
-                        ) {
-                            TextField(
-                                value = commentText,
-                                onValueChange = { commentText = it },
-                                placeholder = { Text(if (replyingTo != null) "Write a reply..." else stringResource(R.string.add_comment_hint)) },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(24.dp),
-                                colors = TextFieldDefaults.colors(
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        } else if (targetTrack?.commentable == false) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp).height(52.dp).background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    RoundedCornerShape(24.dp)
                                 ),
-                                maxLines = 4,
-                                enabled = !isPosting,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = {
-                                    if (commentText.isNotBlank()) {
-                                        viewModel.postComment(commentText, null); commentText = ""
-                                    }
-                                })
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            IconButton(
-                                onClick = hapticAction(HapticKind.UI) {
-                                    if (commentText.isNotBlank()) {
-                                        viewModel.postComment(commentText, null); commentText = ""
-                                    }
-                                },
-                                enabled = !isPosting && commentText.isNotBlank(),
-                                modifier = Modifier.size(48.dp).background(
-                                    if (commentText.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                    CircleShape
-                                )
+                                contentAlignment = Alignment.Center
                             ) {
-                                if (isPosting) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(24.dp),
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        strokeWidth = 2.dp
+                                Text(
+                                    text = stringResource(R.string.comments_disabled),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        } else {
+                            CommentLengthIndicator(
+                                length = commentText.length,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.Bottom
+                            ) {
+                                TextField(
+                                    value = commentText,
+                                    onValueChange = {
+                                        viewModel.clearCommentsActionError()
+                                        commentText = com.alananasss.kittytune.data.network.sanitizeCommentInput(it)
+                                    },
+                                    placeholder = { Text(if (replyingTo != null) "Write a reply..." else stringResource(R.string.add_comment_hint)) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(24.dp),
+                                    colors = TextFieldDefaults.colors(
+                                        focusedIndicatorColor = Color.Transparent,
+                                        unfocusedIndicatorColor = Color.Transparent,
+                                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    ),
+                                    maxLines = 4,
+                                    enabled = !isPosting,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(onSend = {
+                                        val target = targetTrack
+                                        if (target != null) viewModel.postComment(commentText, null, target)
+                                    })
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                IconButton(
+                                    onClick = hapticAction(HapticKind.UI) {
+                                        val target = targetTrack
+                                        if (target != null) viewModel.postComment(commentText, null, target)
+                                    },
+                                    enabled = !isPosting && commentText.isNotBlank(),
+                                    modifier = Modifier.size(48.dp).background(
+                                        if (commentText.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                        CircleShape
                                     )
-                                } else {
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.Send,
-                                        stringResource(R.string.comment_send_action),
-                                        tint = if (commentText.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(start = 2.dp)
-                                    )
+                                ) {
+                                    if (isPosting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(24.dp),
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.Send,
+                                            stringResource(R.string.comment_send_action),
+                                            tint = if (commentText.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(start = 2.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -9935,20 +10042,59 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                 contentAlignment = Alignment.Center
             ) { ContainedLoadingIndicator() }
         } else if (organizedComments.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    val emptyError = viewModel.commentsErrorMessage
+                    val emptyText = when {
+                        targetTrack?.commentable == false -> stringResource(R.string.comments_disabled)
+                        emptyError != null -> emptyError
+                        targetTrack?.revealComments == false -> stringResource(R.string.comments_private)
+                        else -> stringResource(R.string.comment_no_comments)
+                    }
                     Icon(
                         Icons.Rounded.ChatBubbleOutline,
                         null,
                         modifier = Modifier.size(80.dp),
                         tint = MaterialTheme.colorScheme.surfaceVariant
-                    ); Spacer(Modifier.height(16.dp)); Text(
-                    stringResource(R.string.comment_no_comments),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        emptyText,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    if (targetTrack?.commentable == false) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(R.string.comments_disabled_sub),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    } else if (emptyError != null) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = hapticAction(HapticKind.UI) {
+                                    viewModel.loadComments(refresh = true, specificTrack = targetTrack)
+                                }
+                            ) {
+                                Text(stringResource(R.string.btn_retry))
+                            }
+                            if (viewModel.commentsErrorNeedsLogin) {
+                                Button(
+                                    onClick = hapticAction(HapticKind.UI) {
+                                        viewModel.requestLogin()
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.nav_login))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -10000,7 +10146,7 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Surface(
+                        if (totalReactionCount > 0) Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                             modifier = Modifier.hapticClickable { isViewingReactions = true }
@@ -10009,12 +10155,12 @@ fun CommentsSheetContent(viewModel: PlayerViewModel, onClose: () -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
-                                Text(text = "🔥 👏 🥹", fontSize = 13.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    availableEmojis.forEach { EmojiImage(it, 16.dp) }
+                                }
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (totalReactionCount > 0) totalReactionCount.toString() else formatSoundCloudCount(
-                                        targetTrack?.commentCount ?: organizedComments.size
-                                    ),
+                                    text = totalReactionCount.toString(),
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -10170,6 +10316,7 @@ private fun CommentThread(
     onDeleteComment: (Comment) -> Unit
 ) {
     val avatar = if (isReply) 26.dp else 38.dp
+    val folded = foldedComment(comment, viewModel)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             val userId = comment.user?.id ?: 0L
@@ -10199,19 +10346,23 @@ private fun CommentThread(
             }
 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                CommentHeader(comment = comment, viewModel = viewModel)
-                CommentContent(comment = comment, viewModel = viewModel)
-                CommentActions(
-                    comment = comment,
-                    viewModel = viewModel,
-                    myId = myId,
-                    isGuest = isGuest,
-                    onDelete = { onDeleteComment(comment) }
-                )
+                if (folded != null) {
+                    FoldedComment(folded, comment, viewModel)
+                } else {
+                    CommentHeader(comment = comment, viewModel = viewModel)
+                    CommentContent(comment = comment, viewModel = viewModel)
+                    CommentActions(
+                        comment = comment,
+                        viewModel = viewModel,
+                        myId = myId,
+                        isGuest = isGuest,
+                        onDelete = { onDeleteComment(comment) }
+                    )
+                }
             }
         }
 
-        if (!comment.replies.isNullOrEmpty()) {
+        if (!comment.replies.isNullOrEmpty() || comment.repliesCursor != null) {
             // The thread line runs under the comment's avatar, so the replies read as hanging off it.
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                 Box(Modifier.width(avatar).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
@@ -10223,7 +10374,7 @@ private fun CommentThread(
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    comment.replies.forEach { reply ->
+                    comment.replies.orEmpty().forEach { reply ->
                         CommentItemUI(
                             comment = reply,
                             viewModel = viewModel,
@@ -10233,6 +10384,7 @@ private fun CommentThread(
                             onDeleteComment = onDeleteComment
                         )
                     }
+                    MoreReplies(comment, viewModel)
                 }
             }
         }
@@ -10271,14 +10423,7 @@ private fun CommentHeader(comment: Comment, viewModel: PlayerViewModel) {
                 color = MaterialTheme.colorScheme.primaryContainer,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable {
-                        val t = viewModel.selectedTrackForSheet
-                        if (t != null && t.id != viewModel.uiCurrentTrack?.id) {
-                            viewModel.playTrackAtPosition(t, at)
-                        } else {
-                            viewModel.seekTo(at)
-                        }
-                    }
+                    .clickable { viewModel.playFromComment(at) }
             ) {
                 Text(
                     text = String.format(Locale.getDefault(), "%d:%02d", at / 60000, (at % 60000) / 1000),
@@ -10306,102 +10451,21 @@ private fun CommentHeader(comment: Comment, viewModel: PlayerViewModel) {
 /** The words, the foreign words glossed under them, and the translate link when the comment is in another language. */
 @Composable
 private fun CommentContent(comment: Comment, viewModel: PlayerViewModel) {
-    var translatedText by remember { mutableStateOf<String?>(null) }
-    var showTranslation by remember { mutableStateOf(false) }
-    var isTranslating by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
     val haptics = rememberAppHaptics()
-
-    if (showTranslation && !translatedText.isNullOrEmpty()) {
-        CommentBodyText(body = translatedText!!, onMentionClick = {
-            haptics.perform(HapticKind.LIGHT)
-            viewModel.resolveAndNavigateToArtist(it)
-        })
-    } else {
-        CommentBodyText(body = comment.body, onMentionClick = {
-            haptics.perform(HapticKind.LIGHT)
-            viewModel.resolveAndNavigateToArtist(it)
-        })
-    }
-
-    val currentLocale = java.util.Locale.getDefault()
-    val langCode = currentLocale.language
-    val langName = remember(currentLocale) {
-        currentLocale.getDisplayLanguage(currentLocale)
-            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(currentLocale) else it.toString() }
-    }
-
+    val translation = com.alananasss.kittytune.ui.common.rememberCommentTranslation(comment.body)
+    CommentBodyText(body = translation.text, onMentionClick = {
+        haptics.perform(HapticKind.LIGHT)
+        viewModel.resolveAndNavigateToArtist(it)
+    })
     // A comment that mixes the reader's language with another one: the foreign words, each with its meaning, under it.
-    val glosses by produceState(emptyList<Pair<String, String>>(), comment.body, langCode) {
-        value = if (!com.alananasss.kittytune.util.WordGloss.isMixed(comment.body, langCode)) emptyList()
-        else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            com.alananasss.kittytune.util.WordGloss.glossFor(comment.body, langCode)
-        }
+    translation.gloss?.let {
+        Text(text = it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (glosses.isNotEmpty()) {
-        Text(
-            text = com.alananasss.kittytune.util.WordGloss.line(glosses),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-
-    // Hidden until the detector has answered, so it never flashes up on a comment already in the reader's language.
-    val needsTranslation by produceState(false, comment.body, langCode) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            com.alananasss.kittytune.util.LanguageDetection.needsTranslation(comment.body, langCode)
-        }
-    }
-    if (translatedText == null && !isTranslating && needsTranslation) {
-        Text(
-            text = stringResource(R.string.comment_translate, langName),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .hapticClickable {
-                    isTranslating = true
-                    scope.launch(Dispatchers.IO) {
-                        val res = com.alananasss.kittytune.data.network.FreeTranslator.translateMissing(
-                            listOf(comment.body),
-                            langCode
-                        )
-                        val t = res[comment.body.trim()]
-                        withContext(Dispatchers.Main) {
-                            if (t != null && t.lowercase() != comment.body.trim().lowercase()) {
-                                translatedText = t
-                                showTranslation = true
-                            } else {
-                                translatedText = ""
-                            }
-                            isTranslating = false
-                        }
-                    }
-                }
-                .padding(vertical = 2.dp)
-        )
-    } else if (isTranslating) {
-        Text(
-            text = stringResource(R.string.comment_translating),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-            modifier = Modifier.padding(vertical = 2.dp)
-        )
-    } else if (!translatedText.isNullOrEmpty()) {
-        Text(
-            text = if (showTranslation) stringResource(R.string.comment_see_original) else stringResource(
-                R.string.comment_translate,
-                langName
-            ),
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .hapticClickable { showTranslation = !showTranslation }
-                .padding(vertical = 2.dp)
-        )
-    }
+    com.alananasss.kittytune.ui.common.CommentTranslationLink(
+        translation,
+        modifier = Modifier.padding(vertical = 2.dp),
+        style = MaterialTheme.typography.labelSmall,
+    )
 }
 
 /** Like and reply, as quiet pills under the words. */
@@ -10413,7 +10477,6 @@ private fun CommentActions(
     isGuest: Boolean,
     onDelete: () -> Unit
 ) {
-    val context = LocalContext.current
     val loginToInteractMsg = stringResource(R.string.login_to_interact)
     val isMine = myId != 0L && comment.user?.id == myId
     val liked = comment.isLiked
@@ -10424,7 +10487,7 @@ private fun CommentActions(
     ) {
         CommentActionPill(
             onClick = hapticAction(HapticKind.UI) {
-                if (isGuest) Toast.makeText(context, loginToInteractMsg, Toast.LENGTH_SHORT).show()
+                if (isGuest) viewModel.promptLoginForComment(loginToInteractMsg)
                 else viewModel.toggleCommentLike(comment)
             },
             tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.let {
@@ -10448,7 +10511,7 @@ private fun CommentActions(
 
         CommentActionPill(
             onClick = hapticAction(HapticKind.UI) {
-                if (isGuest) Toast.makeText(context, loginToInteractMsg, Toast.LENGTH_SHORT).show()
+                if (isGuest) viewModel.promptLoginForComment(loginToInteractMsg)
                 else viewModel.startReplying(comment)
             },
             tint = if (isGuest) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f) else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -10484,6 +10547,8 @@ private fun CommentActions(
                 )
             }
         }
+
+        CommentMenu(comment, viewModel, onDelete)
     }
 }
 
@@ -11399,32 +11464,8 @@ fun formatNumber(count: Int): String {
     }
 }
 
-fun getRelativeTime(dateStr: String, context: Context): String {
-    try {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
-        val date = format.parse(dateStr) ?: return ""
-        val diff = System.currentTimeMillis() - date.time;
-        val seconds = diff / 1000;
-        val minutes = seconds / 60;
-        val hours = minutes / 60;
-        val days = hours / 24;
-        val weeks = days / 7;
-        val months = days / 30;
-        val years = days / 365
-        return when {
-            seconds < 60 -> context.getString(R.string.time_now)
-            minutes < 60 -> context.getString(R.string.time_minutes_ago, minutes)
-            hours < 24 -> context.getString(R.string.time_hours_ago, hours)
-            days < 7 -> context.getString(R.string.time_days_ago, days)
-            weeks < 5 -> context.getString(R.string.time_weeks_ago, weeks)
-            months < 12 -> context.getString(R.string.time_months_ago, months)
-            years == 1L -> context.getString(R.string.time_one_year_ago)
-            else -> context.getString(R.string.time_years_ago, years)
-        }
-    } catch (e: Exception) {
-        return ""
-    }
-}
+fun getRelativeTime(dateStr: String, context: Context): String =
+    com.alananasss.kittytune.ui.library.getRelativeTime(dateStr, context)
 
 fun parseSoundCloudTags(tagList: String?): List<String> {
     if (tagList.isNullOrBlank()) return emptyList()
@@ -11533,7 +11574,8 @@ fun OldPlayerScreen(
     }
     val backgroundStyle = viewModel.fullPlayerBgStyle
     val fadeUiEnabled by prefs.getAnimatedCoversFadeUiFlow().collectAsState(initial = prefs.getAnimatedCoversFadeUiEnabled())
-    val backdropAnimatedUrl = if (fadeUiEnabled) {
+    val musicVideo = rememberMusicVideo(viewModel, covered = viewModel.showLyricsSheet || viewModel.showNightScreen)
+    val backdropAnimatedUrl = if (fadeUiEnabled && !musicVideo.isShowing) {
         viewModel.currentAnimatedCoverTallUrl ?: viewModel.currentAnimatedCoverUrl
     } else null
     var showLyricsButtonEnabled by remember { mutableStateOf(prefs.getShowLyricsButtonEnabled()) }
@@ -11696,7 +11738,7 @@ fun OldPlayerScreen(
                     artworkUrl = track.fullResArtwork,
                     modifier = Modifier.fillMaxSize(),
                     motionSuppressed = viewModel.showNightScreen,
-                    animate = viewModel.uiIsPlaying
+                    animate = viewModel.uiIsPlaying && !musicVideo.isShowing
                 ) {
                     AsyncImage(
                         model = track.fullResArtwork,
@@ -11728,6 +11770,11 @@ fun OldPlayerScreen(
                 )
             }
         }
+        MusicVideoBackground(
+            musicVideo,
+            viewModel,
+            scrim = if (isBlurMode) Color.Black else MaterialTheme.colorScheme.background,
+        )
 
         // Orientation MUST come from the real layout constraints, not LocalConfiguration:
         // on several tablets Configuration keeps reporting the natural (landscape) width/height
@@ -12063,18 +12110,21 @@ fun OldPlayerScreen(
 
                                 if (viewModel.isYourMixActive) {
                                     Spacer(Modifier.width(4.dp))
+                                    // Fills before the wave moves on, then the next track starts empty again.
+                                    val dislike = com.alananasss.kittytune.ui.common.rememberDislikeFill(viewModel.uiCurrentTrack?.id)
                                     IconButton(
                                         onClick = {
                                             view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
-                                            viewModel.dislikeCurrentTrackInMix()
+                                            dislike.press { viewModel.dislikeCurrentTrackInMix() }
                                         },
                                         modifier = Modifier.size(44.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.ThumbDown,
+                                        com.alananasss.kittytune.ui.common.DislikeFillIcon(
+                                            fill = dislike,
                                             contentDescription = stringResource(R.string.mix_dislike),
                                             tint = iconTint,
-                                            modifier = Modifier.size(28.dp)
+                                            fillTint = (iconTint).copy(alpha = 1f),
+                                            size = 28.dp,
                                         )
                                     }
                                 }
@@ -12668,18 +12718,21 @@ fun OldPlayerScreen(
 
                             if (viewModel.isYourMixActive) {
                                 Spacer(Modifier.width(4.dp))
+                                // Fills before the wave moves on, then the next track starts empty again.
+                                val dislike = com.alananasss.kittytune.ui.common.rememberDislikeFill(viewModel.uiCurrentTrack?.id)
                                 IconButton(
                                     onClick = {
                                         view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
-                                        viewModel.dislikeCurrentTrackInMix()
+                                        dislike.press { viewModel.dislikeCurrentTrackInMix() }
                                     },
                                     modifier = Modifier.size(44.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ThumbDown,
+                                    com.alananasss.kittytune.ui.common.DislikeFillIcon(
+                                        fill = dislike,
                                         contentDescription = stringResource(R.string.mix_dislike),
                                         tint = iconTint,
-                                        modifier = Modifier.size(28.dp)
+                                        fillTint = (iconTint).copy(alpha = 1f),
+                                        size = 28.dp,
                                     )
                                 }
                             }
@@ -12688,23 +12741,10 @@ fun OldPlayerScreen(
                 }
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Memoised + observed: a synchronous SharedPreferences read on every
-                // recomposition of this scope is pure overhead for a debug toggle.
-                var automixDebugOverlayEnabled by remember { mutableStateOf(prefs.getAutomixDebugOverlayEnabled()) }
-                DisposableEffect(Unit) {
-                    val sp = context.getSharedPreferences("player_state", Context.MODE_PRIVATE)
-                    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                        if (key == PlayerPreferences.KEY_AUTOMIX_DEBUG_OVERLAY || key == PlayerPreferences.KEY_AUTOMIX_ENABLED) {
-                            automixDebugOverlayEnabled = prefs.getAutomixDebugOverlayEnabled()
-                        }
-                    }
-                    sp.registerOnSharedPreferenceChangeListener(listener)
-                    onDispose { sp.unregisterOnSharedPreferenceChangeListener(listener) }
-                }
-                if (automixDebugOverlayEnabled) {
-                    com.alananasss.kittytune.ui.player.automix.AutomixDebugOverlay(
-                        currentPosition = { viewModel.uiCurrentPosition }
-                    )
+                // Automix: a pill while it is on, opening its sheet; it replaces the developer HUD that sat over the
+                // player (desktop tester's list, 75).
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    com.alananasss.kittytune.ui.player.automix.AutomixChip(viewModel, contentColor = mainContentColor, modifier = Modifier.padding(bottom = 6.dp))
                 }
 
                 Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
@@ -13019,14 +13059,14 @@ fun OldPlayerProgress(viewModel: PlayerViewModel, textColor: Color) {
         ) {
             Text(
                 text = makeTimeString(if (isDragging) dragPosition.toLong() else progressState.value.toLong()),
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = textColor.copy(alpha = 0.7f)
             )
             val showRemaining by prefs.getShowRemainingTimeFlow().collectAsState(initial = prefs.getShowRemainingTime())
             val curPos = if (isDragging) dragPosition.toLong() else progressState.value.toLong()
             Text(
                 text = if (showRemaining) com.alananasss.kittytune.utils.makeRemainingTimeString(curPos, totalDuration.toLong()) else makeTimeString(totalDuration.toLong()),
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = textColor.copy(alpha = 0.7f),
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
@@ -14604,7 +14644,8 @@ fun SoundCloudPlayerView(
                                 style = MaterialTheme.typography.displayMedium.copy(
                                     fontSize = 38.sp,
                                     fontWeight = FontWeight.Normal,
-                                    letterSpacing = (-0.5).sp
+                                    letterSpacing = (-0.5).sp,
+                                    fontFeatureSettings = "tnum",
                                 ),
                                 color = Color.White
                             )
@@ -14622,7 +14663,8 @@ fun SoundCloudPlayerView(
                                 style = MaterialTheme.typography.displayMedium.copy(
                                     fontSize = 38.sp,
                                     fontWeight = FontWeight.Normal,
-                                    letterSpacing = (-0.5).sp
+                                    letterSpacing = (-0.5).sp,
+                                    fontFeatureSettings = "tnum",
                                 ),
                                 color = Color.White,
                                 modifier = Modifier
@@ -14740,7 +14782,7 @@ fun SoundCloudPlayerView(
                         StaticWaveformPlaceholder(track = pageTrack, viewModel = viewModel)
                     }
 
-                    if (showReactionsBar && !isSpotifyTrack && pageTrack.source != "youtube") {
+                    if (showReactionsBar && pageTrack.hasSoundCloudComments()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Surface(
                             shape = RoundedCornerShape(28.dp),
@@ -14771,9 +14813,9 @@ fun SoundCloudPlayerView(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     listOf("🔥", "👏", "🥹", "❤️").forEach { emoji ->
-                                        Text(
-                                            text = emoji,
-                                            fontSize = 19.sp,
+                                        EmojiImage(
+                                            emoji,
+                                            size = 22.dp,
                                             modifier = Modifier.clickable {
                                                 view.performAppHaptic(HapticFeedbackConstants.CLOCK_TICK)
                                                 viewModel.toggleQuickReaction(emoji, pageTrack)
@@ -14800,7 +14842,7 @@ fun SoundCloudPlayerView(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 slots.forEach { slot ->
-                    val effectiveSlot = if ((isSpotifyTrack || pageTrack.source == "youtube") && slot == PlayerActionButtonSlot.COMMENTS) {
+                    val effectiveSlot = if (!pageTrack.hasSoundCloudComments() && slot == PlayerActionButtonSlot.COMMENTS) {
                         if (!slots.contains(PlayerActionButtonSlot.AUDIO_FX)) {
                             PlayerActionButtonSlot.AUDIO_FX
                         } else if (!slots.contains(PlayerActionButtonSlot.LYRICS)) {
@@ -15103,4 +15145,3 @@ fun SoundCloudPlayerView(
         }
     }
 }
-

@@ -115,7 +115,9 @@ object UpdateManager {
     }
 
     fun findBestApkAsset(release: GithubRelease?): GithubAsset? {
-        val apkAssets = release?.assets?.filter { it.name.endsWith(".apk", ignoreCase = true) } ?: return null
+        val apkAssets = release?.assets?.filter {
+            it.name.endsWith(".apk", ignoreCase = true) && !it.name.contains("wear", ignoreCase = true)
+        } ?: return null
         if (apkAssets.isEmpty()) return null
         if (apkAssets.size == 1) return apkAssets.first()
 
@@ -292,48 +294,54 @@ object UpdateManager {
                     .url(asset.browserDownloadUrl)
                     .build()
 
-                var call = noRedirectClient.newCall(requestGitHub)
-                activeCall = call
-                var response = call.execute()
+                var response: okhttp3.Response? = null
+                try {
+                    var call = noRedirectClient.newCall(requestGitHub)
+                    activeCall = call
+                    response = call.execute()
 
-                if (response.code == 302) {
-                    val downloadUrl = response.header("Location")
-                    response.close()
+                    if (response.code == 302) {
+                        val downloadUrl = response.header("Location")
+                        response.close()
+                        response = null
 
-                    if (downloadUrl != null) {
-                        val requestS3 = Request.Builder()
-                            .url(downloadUrl)
-                            .build()
+                        if (downloadUrl != null) {
+                            val requestS3 = Request.Builder()
+                                .url(downloadUrl)
+                                .build()
 
-                        call = client.newCall(requestS3)
-                        activeCall = call
-                        response = call.execute()
-                    } else {
-                        throw Exception("Redirect without location")
-                    }
-                }
-
-                if (!response.isSuccessful) {
-                    throw Exception("HTTP Error ${response.code}")
-                }
-
-                val body = response.body
-                val totalSize = if (asset.size > 0L) asset.size else body.contentLength()
-
-                body.byteStream().use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buffer = ByteArray(8 * 1024)
-                        var bytesCopied = 0L
-                        var read = 0
-                        while (coroutineContext.isActive && input.read(buffer).also { read = it } >= 0) {
-                            output.write(buffer, 0, read)
-                            bytesCopied += read
-                            if (totalSize > 0L) {
-                                _downloadProgress.value = bytesCopied.toFloat() / totalSize.toFloat()
-                            }
+                            call = client.newCall(requestS3)
+                            activeCall = call
+                            response = call.execute()
+                        } else {
+                            throw Exception("Redirect without location")
                         }
-                        output.flush()
                     }
+
+                    if (!response.isSuccessful) {
+                        throw Exception("HTTP Error ${response.code}")
+                    }
+
+                    val body = response.body
+                    val totalSize = if (asset.size > 0L) asset.size else body.contentLength()
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(8 * 1024)
+                            var bytesCopied = 0L
+                            var read = 0
+                            while (coroutineContext.isActive && input.read(buffer).also { read = it } >= 0) {
+                                output.write(buffer, 0, read)
+                                bytesCopied += read
+                                if (totalSize > 0L) {
+                                    _downloadProgress.value = bytesCopied.toFloat() / totalSize.toFloat()
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                } finally {
+                    runCatching { response?.close() }
                 }
 
                 if (!coroutineContext.isActive) {

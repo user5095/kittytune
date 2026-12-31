@@ -61,7 +61,8 @@
     @Composable
     fun LyricsSettingsScreen(
         onBackClick: () -> Unit,
-        playerViewModel: PlayerViewModel
+        playerViewModel: PlayerViewModel,
+        onOpenTranslation: () -> Unit = {},
     ) {
         val context = LocalContext.current
         val prefs = remember { PlayerPreferences(context) }
@@ -83,10 +84,8 @@
     var showVerticalOffsetDialog by remember { mutableStateOf(false) }
 
     var provider by remember { mutableStateOf(playerViewModel.lyricsProvider) }
-    var targetLang by remember { mutableStateOf(playerViewModel.lyricsTranslationLang) }
 
     var showProviderDialog by remember { mutableStateOf(false) }
-    var showLangDialog by remember { mutableStateOf(false) }
 
     var lyricsUnderCover by remember { mutableStateOf(prefs.getLyricsUnderCoverEnabled()) }
     var lyricsMultiState by remember { mutableStateOf(prefs.getLyricsMultiStateToggle()) }
@@ -131,53 +130,6 @@
                     }
                 },
                 confirmButton = { TextButton(onClick = hapticAction(HapticKind.UI) { showProviderDialog = false }) { Text(stringResource(R.string.btn_cancel)) } }
-            )
-        }
-
-        if (showLangDialog) {
-            val systemLangCode = java.util.Locale.getDefault().language
-            val systemLabel = stringResource(R.string.theme_system)
-            val allLanguages = remember {
-                val locales = java.util.Locale.getISOLanguages()
-                    .map { code ->
-                        val loc = java.util.Locale.forLanguageTag(code)
-                        code to loc.getDisplayLanguage(loc).replaceFirstChar { if (it.isLowerCase()) it.titlecase(loc) else it.toString() }
-                    }
-                    .filter { it.second.isNotBlank() && it.first.length == 2 }
-                    .distinctBy { it.first }
-                    .sortedBy { it.second }
-
-                val list = mutableListOf<Pair<String, String>>()
-                val systemLoc = locales.find { it.first == systemLangCode }
-                if (systemLoc != null) {
-                    list.add(systemLoc.first to "${systemLoc.second} ($systemLabel)")
-                }
-                list.addAll(locales.filter { it.first != systemLangCode })
-                list
-            }
-
-            AlertDialog(
-                onDismissRequest = { showLangDialog = false },
-                title = { Text(stringResource(R.string.pref_lyrics_translation_lang)) },
-                text = {
-                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
-                        items(allLanguages) { (code, name) ->
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    targetLang = code
-                                    showLangDialog = false
-                                    playerViewModel.updateLyricsTranslationLang(code)
-                                }.padding(vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(selected = (targetLang == code), onClick = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(name)
-                            }
-                        }
-                    }
-                },
-                confirmButton = { TextButton(onClick = hapticAction(HapticKind.UI) { showLangDialog = false }) { Text(stringResource(R.string.btn_cancel)) } }
             )
         }
 
@@ -845,7 +797,16 @@
         val settingsListState = rememberLazyListState()
         AutoScrollToHighlightedItem(
             listState = settingsListState,
-            keyToIndex = remember { lyricsSearchControls.associate { it.key to it.sectionIndex } },
+            keyToIndex = remember {
+                lyricsSearchControls.associate { it.key to it.sectionIndex } +
+                    listOf(
+                        "pref_lyrics_under_cover",
+                        "pref_landscape_mini_lyrics",
+                        "pref_lyrics_hide_section_tags",
+                        "pref_lyrics_one_line",
+                        "pref_lyrics_one_line_idle_note",
+                    ).associateWith { 5 }
+            },
         )
 
         SettingsScaffold(
@@ -1165,11 +1126,13 @@
                                 )
                             }
                             if (modeTranslation) add { shape ->
+                                val translation by com.alananasss.kittytune.data.translation.TranslationSettings.config.collectAsState()
+                                val language = com.alananasss.kittytune.data.translation.TranslationLanguages.nameOf(playerViewModel.lyricsTranslationLang)
                                 SettingsItem(
                                     shape = shape,
-                                    title = stringResource(R.string.pref_lyrics_translation_lang),
-                                    subtitle = targetLang.uppercase(),
-                                    onClick = hapticAction(HapticKind.UI) { showLangDialog = true }
+                                    title = stringResource(R.string.translation_settings_title),
+                                    subtitle = "$language · ${translationServiceLabel(translation)}",
+                                    onClick = hapticAction(HapticKind.UI, onOpenTranslation)
                                 )
                             }
                             add { shape ->
@@ -1298,7 +1261,10 @@
                             val placementIndex = underCoverIndex + 2
                             val alwaysIndex = underCoverIndex + 3
                             val miniLandscapeIndex = underCoverIndex + (if (lyricsUnderCover) 4 else 1)
-                            val totalVisibleItems = miniLandscapeIndex + 1
+                            val hideSectionTagsIndex = miniLandscapeIndex + 1
+                            val oneLineIndex = hideSectionTagsIndex + 1
+                            val oneLineIdleNoteIndex = oneLineIndex + 1
+                            val totalVisibleItems = if (playerViewModel.oneLineLyricsEnabled) oneLineIdleNoteIndex + 1 else oneLineIndex + 1
 
                             SettingsItem(
                                 shape = getSettingsShape(totalVisibleItems, showButtonIdx),
@@ -1339,7 +1305,8 @@
                                 onSwitchChange = {
                                     lyricsUnderCover = it
                                     prefs.setLyricsUnderCoverEnabled(it)
-                                }
+                                },
+                                highlightKey = "pref_lyrics_under_cover"
                             )
 
                             androidx.compose.animation.AnimatedVisibility(
@@ -1396,6 +1363,42 @@
                                 },
                                 highlightKey = "pref_landscape_mini_lyrics"
                             )
+
+                            SettingsItem(
+                                shape = getSettingsShape(totalVisibleItems, hideSectionTagsIndex),
+                                title = stringResource(R.string.pref_lyrics_hide_section_tags),
+                                subtitle = stringResource(R.string.pref_lyrics_hide_section_tags_sub),
+                                hasSwitch = true,
+                                switchState = playerViewModel.hidePlainSectionTags,
+                                onSwitchChange = { playerViewModel.updateHidePlainSectionTags(it) },
+                                highlightKey = "pref_lyrics_hide_section_tags"
+                            )
+
+                            SettingsItem(
+                                shape = getSettingsShape(totalVisibleItems, oneLineIndex),
+                                title = stringResource(R.string.pref_lyrics_one_line_title),
+                                subtitle = stringResource(R.string.pref_lyrics_one_line_sub),
+                                hasSwitch = true,
+                                switchState = playerViewModel.oneLineLyricsEnabled,
+                                onSwitchChange = { playerViewModel.updateOneLineLyricsEnabled(it) },
+                                highlightKey = "pref_lyrics_one_line"
+                            )
+
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = playerViewModel.oneLineLyricsEnabled,
+                                enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+                                exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut()
+                            ) {
+                                SettingsItem(
+                                    shape = getSettingsShape(totalVisibleItems, oneLineIdleNoteIndex),
+                                    title = stringResource(R.string.pref_lyrics_one_line_idle_note),
+                                    subtitle = stringResource(R.string.pref_lyrics_one_line_idle_note_sub),
+                                    hasSwitch = true,
+                                    switchState = playerViewModel.oneLineIdleNote,
+                                    onSwitchChange = { playerViewModel.updateOneLineIdleNote(it) },
+                                    highlightKey = "pref_lyrics_one_line_idle_note"
+                                )
+                            }
                         }
                     }
                 }
@@ -1411,4 +1414,3 @@
             Text(text)
         }
     }
-

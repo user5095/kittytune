@@ -16,11 +16,14 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
     private val records = LinkedHashMap<String, Record>()
     private val sequences = HashMap<String, Long>()
     private var loaded = false
+    // Reuse record references across pages. Payloads remain on disk.
+    private var sendOrder: List<Record>? = null
     internal var payloadReads: Long = 0
         private set
 
     @Synchronized fun load() {
         if (loaded) return
+        sendOrder = null
         records.clear()
         sequences.clear()
         if (file.exists()) file.inputStream().buffered().use { input ->
@@ -66,7 +69,8 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
 
     private fun index(event: SyncEvent, offset: Long, length: Int) {
         if (records.containsKey(event.id)) return
-        records[event.id] = Record(event.deviceId, event.seq, event.kind, offset, length, event.isWellFormed)
+        sendOrder = null
+        records[event.id] = Record(event.deviceId, event.seq, event.kind, offset, length, event.isWellFormed && event.kind != "local_cleared_listen")
         sequences[event.deviceId] = maxOf(sequences[event.deviceId] ?: Long.MIN_VALUE, event.seq)
     }
 
@@ -78,17 +82,49 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
     // Materialize detached snapshots while holding the lock: appends or clear cannot invalidate
     // byte ranges while reading, and callers keep their snapshot after the file is cleared.
     @Synchronized fun all(): List<SyncEvent> { load(); return read(records.values) }
+    @Synchronized fun listenIds(): List<String> {
+        load()
+        return records.entries.mapNotNull { (id, record) -> id.takeIf { record.kind == SyncKinds.LISTEN } }
+    }
+
+    @Synchronized fun listens(ids: List<String>): List<SyncEvent> {
+        load()
+        return read(ids.mapNotNull { records[it]?.takeIf { row -> row.kind == SyncKinds.LISTEN } })
+    }
+
     @Synchronized fun ofKind(kind: String): List<SyncEvent> { load(); return read(records.values.filter { it.kind == kind }) }
+
+    @Synchronized fun ranges(): Map<String, List<SyncSeqRange>> {
+        load()
+        return syncSequenceRanges(records.values.map { it.deviceId to it.seq })
+    }
 
     @Synchronized fun eventsToSend(
         peerMarks: Map<String, Long>, peerDeviceId: String? = null,
         limit: Int = SyncMerge.MAX_EVENTS_PER_EXCHANGE,
+        peerRanges: Map<String, List<SyncSeqRange>> = emptyMap(),
+        includeFavorites: Boolean = true,
     ): List<SyncEvent> {
         load()
-        val selected = records.values.asSequence()
-            .filter { it.wellFormed && it.deviceId != peerDeviceId && it.seq > (peerMarks[it.deviceId] ?: 0L) }
-            .sortedWith(compareBy({ it.deviceId }, { it.seq }))
-            .take(limit).toList()
+        require(limit >= 0)
+        val eligible: (Record) -> Boolean = {
+            it.wellFormed && it.deviceId != peerDeviceId &&
+                (includeFavorites || (it.kind != SyncKinds.LIKE && it.kind != SyncKinds.PLAYLIST_LIKE)) &&
+                it.seq > (peerMarks[it.deviceId] ?: 0L) &&
+                !syncRangeContains(peerRanges[it.deviceId], it.seq)
+        }
+        val ordered = sendOrder
+        val selected = if (ordered != null) {
+            ordered.asSequence().filter(eligible).take(limit).toList()
+        } else {
+            val order = compareBy<Record>({ it.deviceId }, { it.seq })
+            val first = records.values.asSequence().filter(eligible).take(if (limit == Int.MAX_VALUE) limit else limit + 1).toList()
+            if (first.size <= limit) first.sortedWith(order) else {
+                val snapshot = records.values.sortedWith(order)
+                sendOrder = snapshot
+                snapshot.asSequence().filter(eligible).take(limit).toList()
+            }
+        }
         return read(selected)
     }
 
@@ -140,8 +176,44 @@ internal class SyncJournal(private val file: File, private val gson: Gson = Gson
         }
     }
 
+    /** Preserve sequence continuity without keeping listening data or losing offline likes. */
+    @Synchronized fun clearListens(localId: String) {
+        load()
+        if (records.values.none { it.kind == SyncKinds.LISTEN }) return
+        val tmp = File.createTempFile("listens-", ".tmp", file.absoluteFile.parentFile)
+        try {
+            RandomAccessFile(file, "r").use { input ->
+                java.io.FileOutputStream(tmp).use { output ->
+                    val writer = output.bufferedWriter(Charsets.UTF_8)
+                    for (record in records.values) {
+                        if (record.kind == SyncKinds.LISTEN) {
+                            // Older peers ignore unknown kinds but still advance their cursor.
+                            val kind = if (record.deviceId == localId) "cleared_listen" else "local_cleared_listen"
+                            writer.write(gson.toJson(SyncEvent(record.deviceId, record.seq, 0, kind, "{}")))
+                        } else {
+                            val bytes = ByteArray(record.length)
+                            input.seek(record.offset)
+                            input.readFully(bytes)
+                            writer.write(String(bytes, Charsets.UTF_8))
+                        }
+                        writer.newLine()
+                    }
+                    writer.flush()
+                    output.fd.sync()
+                }
+            }
+            Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            loaded = false
+            load()
+        } finally {
+            tmp.delete()
+        }
+    }
+
     @Synchronized fun clear() {
         Files.deleteIfExists(file.toPath())
+        sendOrder = null
         records.clear()
         sequences.clear()
         loaded = true

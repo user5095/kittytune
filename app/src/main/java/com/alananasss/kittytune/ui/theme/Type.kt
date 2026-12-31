@@ -211,3 +211,79 @@ fun rememberLyricsFontFamily(lyricsFont: LyricsFont): FontFamily {
     }
 }
 
+/** Lazy variable-font presets derived from the bundled Google Sans Flex typeface for expressive headers. */
+@OptIn(ExperimentalTextApi::class)
+object ExpressiveFlexFonts {
+    val condensedDigits: FontFamily by lazy {
+        FontFamily(
+            Font(
+                resId = WearResources.font.kittytune_flex,
+                weight = androidx.compose.ui.text.font.FontWeight.Black,
+                variationSettings = FontVariation.Settings(
+                    FontVariation.weight(860),
+                    FontVariation.width(52f),
+                    FontVariation.Setting("ROND", 100f),
+                    FontVariation.Setting("opsz", 144f),
+                ),
+            )
+        )
+    }
+
+    val editorialItalic: FontFamily by lazy {
+        FontFamily(
+            Font(
+                resId = WearResources.font.kittytune_flex,
+                weight = androidx.compose.ui.text.font.FontWeight.Black,
+                variationSettings = FontVariation.Settings(
+                    FontVariation.weight(900),
+                    FontVariation.width(78f),
+                    FontVariation.slant(-10f),
+                    FontVariation.Setting("ROND", 0f),
+                    FontVariation.Setting("opsz", 144f),
+                ),
+            )
+        )
+    }
+
+    val roundedDisplay: FontFamily by lazy {
+        FontFamily(
+            Font(
+                resId = WearResources.font.kittytune_flex,
+                weight = androidx.compose.ui.text.font.FontWeight.Black,
+                variationSettings = FontVariation.Settings(
+                    FontVariation.weight(880),
+                    FontVariation.width(108f),
+                    FontVariation.Setting("ROND", 100f),
+                    FontVariation.Setting("opsz", 144f),
+                ),
+            )
+        )
+    }
+}
+
+/** The condensed digits of the alarms, from a thin outline (step 0) to their boldest cut, to be animated between. */
+@OptIn(ExperimentalTextApi::class)
+object AlarmDigitFonts {
+    const val LAST = 8
+
+    fun weight(step: Int) = androidx.compose.ui.text.font.FontWeight(241 + step * 76)
+
+    private val families = List(LAST + 1) { step ->
+        lazy {
+            FontFamily(
+                Font(
+                    resId = WearResources.font.kittytune_flex,
+                    weight = weight(step),
+                    variationSettings = FontVariation.Settings(
+                        FontVariation.weight(240 + step * 76),
+                        FontVariation.width(58f + step),
+                        FontVariation.Setting("ROND", 100f),
+                        FontVariation.Setting("opsz", 144f),
+                    ),
+                )
+            )
+        }
+    }
+
+    fun family(step: Int): FontFamily = families[step].value
+}

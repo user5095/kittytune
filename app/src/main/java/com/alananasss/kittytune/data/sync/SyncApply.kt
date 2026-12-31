@@ -4,6 +4,7 @@ import com.alananasss.kittytune.KittyTuneApp
 import com.alananasss.kittytune.data.ListeningStatsRepository
 import com.alananasss.kittytune.data.local.AppDatabase
 import com.alananasss.kittytune.data.local.ListeningStatsEvent
+import com.alananasss.kittytune.data.local.PlayerPreferences
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -16,30 +17,69 @@ object SyncApply {
     private val gson = Gson()
     private val gate = Mutex()
 
+    internal suspend fun <T> withListenGate(block: suspend () -> T): T = gate.withLock { block() }
+
     // Retry from the journal if the process stopped or an insert failed after the events landed.
     private var needsListenReplay = true
+    private val likesReplay = SyncProjectionReplay()
 
     suspend fun mergeAndApply(incoming: List<SyncEvent>): List<SyncEvent> = gate.withLock {
+        check(!SyncLog.sessionPaused) { "Sync session is suspended" }
         val events = SyncLog.merge(incoming)
-        projectListens(if (needsListenReplay) SyncLog.ofKind(SyncKinds.LISTEN) else events)
-        if (events.any { it.kind == SyncKinds.LIKE || it.kind == SyncKinds.PLAYLIST_LIKE }) {
-            try { SyncLikes.reconcile() } catch (_: Throwable) {}
-        }
+        if (needsListenReplay) recoverListens() else projectListens(events)
+        if (events.any { it.kind == SyncKinds.LIKE || it.kind == SyncKinds.PLAYLIST_LIKE }) likesReplay.invalidate()
+        // Failure must reach the caller; a duplicate retry still replays the durable journal.
+        // Keep the journal and its receipt ranges durable even when this device has
+        // paused favorite projection. Do not acknowledge a pending projection as done.
+        likesReplay.apply(enabled = PlayerPreferences().getSyncLikesEnabled()) { SyncLikes.reconcile() }
         events
+    }
+
+    /** Apply already-received favorite changes on opt-in even if the next exchange is empty. */
+    suspend fun replayFavorites() = withContext(Dispatchers.IO) {
+        gate.withLock {
+            if (SyncLog.sessionPaused || SyncPeers.isEmpty() || !PlayerPreferences().getSyncLikesEnabled()) return@withLock
+            likesReplay.invalidate()
+            likesReplay.apply { SyncLikes.reconcile() }
+        }
     }
 
     /** Rebuilds missing rows. Replaying an existing event leaves its statistics unchanged. */
     suspend fun reconcile(): Int = withContext(Dispatchers.IO) {
+        if (SyncLog.sessionPaused) return@withContext 0
         val restored = gate.withLock {
             needsListenReplay = true
-            projectListens(SyncLog.ofKind(SyncKinds.LISTEN))
+            recoverListens()
         }
-        val likes = if (SyncPeers.isEmpty()) 0 else runCatching { SyncLikes.reconcile() }.getOrDefault(0)
+        val likes = gate.withLock {
+            if (SyncPeers.isEmpty() || !PlayerPreferences().getSyncLikesEnabled()) 0
+            else runCatching { SyncLikes.reconcile() }.getOrDefault(0)
+        }
         restored + likes
+    }
+
+    private suspend fun recoverListens(): Int {
+        needsListenReplay = true
+        val dao = AppDatabase.getDatabase(KittyTuneApp.instance).downloadDao()
+        var inserted = 0
+        // Stay below SQLite's bind limit. A count alone cannot detect holes in the middle.
+        for (page in SyncLog.listenIds().chunked(500)) {
+            val present = dao.storedListenIds(page).toHashSet()
+            val missing = page.filterNot(present::contains)
+            if (missing.isNotEmpty()) inserted += insertListens(SyncLog.listens(missing))
+        }
+        needsListenReplay = false
+        return inserted
     }
 
     private suspend fun projectListens(events: List<SyncEvent>): Int {
         needsListenReplay = true
+        val count = insertListens(events)
+        needsListenReplay = false
+        return count
+    }
+
+    private suspend fun insertListens(events: List<SyncEvent>): Int {
         val rows = events.mapNotNull { event -> if (event.kind == SyncKinds.LISTEN) toRow(event) else null }
         val inserted = if (rows.isEmpty()) 0 else withContext(NonCancellable) {
             val dao = AppDatabase.getDatabase(KittyTuneApp.instance).downloadDao()
@@ -47,7 +87,6 @@ object SyncApply {
             if (count > 0) ListeningStatsRepository.onStatsChanged()
             count
         }
-        needsListenReplay = false
         return inserted
     }
 

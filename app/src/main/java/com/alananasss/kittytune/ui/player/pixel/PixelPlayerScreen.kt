@@ -86,6 +86,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.input.pointer.pointerInput
+import com.alananasss.kittytune.ui.player.cover.MusicVideoBackground
+import com.alananasss.kittytune.ui.player.cover.rememberMusicVideo
 import com.alananasss.kittytune.audio.haptics.performAppHaptic
 import com.alananasss.kittytune.ui.player.playerDismissGesture
 import androidx.compose.ui.layout.ContentScale
@@ -231,7 +233,8 @@ fun PixelPlayerScreen(
 
     var backgroundStyle by remember { mutableStateOf(prefs.getPlayerStyle()) }
     val fadeUiEnabled by prefs.getAnimatedCoversFadeUiFlow().collectAsState(initial = prefs.getAnimatedCoversFadeUiEnabled())
-    val backdropAnimatedUrl = if (fadeUiEnabled) {
+    val musicVideo = rememberMusicVideo(viewModel, covered = viewModel.showLyricsSheet || viewModel.showNightScreen)
+    val backdropAnimatedUrl = if (fadeUiEnabled && !musicVideo.isShowing) {
         viewModel.currentAnimatedCoverTallUrl ?: viewModel.currentAnimatedCoverUrl
     } else null
 
@@ -432,7 +435,7 @@ fun PixelPlayerScreen(
                 FluidArtworkBackground(
                     artworkUrl = track.fullResArtwork,
                     modifier = Modifier.fillMaxSize(),
-                    animate = viewModel.uiIsPlaying
+                    animate = viewModel.uiIsPlaying && !musicVideo.isShowing
                 ) {
                     AsyncImage(
                         model = track.fullResArtwork,
@@ -477,6 +480,11 @@ fun PixelPlayerScreen(
                 )
             }
         }
+        MusicVideoBackground(
+            musicVideo,
+            viewModel,
+            scrim = if (isBlurMode) Color.Black else colorScheme.surface,
+        )
 
         val verticalDragModifier = Modifier
         val windowSizeInfo = com.alananasss.kittytune.ui.common.rememberWindowSizeInfo(maxWidth, maxHeight)
@@ -971,6 +979,7 @@ fun PixelPlayerScreen(
                         text = makeTimeString(effectivePositionState.value),
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontFamily = if (LocalPixelTheme.current) PixelFontFamily else GoogleSansRounded,
+                            fontFeatureSettings = "tnum",
                             color = subTextColor
                         )
                     )
@@ -979,6 +988,7 @@ fun PixelPlayerScreen(
                         text = if (showRemaining) com.alananasss.kittytune.utils.makeRemainingTimeString(effectivePositionState.value, totalDuration) else makeTimeString(totalDuration),
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontFamily = if (LocalPixelTheme.current) PixelFontFamily else GoogleSansRounded,
+                            fontFeatureSettings = "tnum",
                             color = subTextColor
                         ),
                         modifier = Modifier

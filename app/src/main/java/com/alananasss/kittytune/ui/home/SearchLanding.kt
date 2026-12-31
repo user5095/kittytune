@@ -8,10 +8,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -52,7 +55,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -587,100 +592,121 @@ fun SearchTopMatchHeroCard(
     isSpotify: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        onClick = onArtistClick,
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-    ) {
-        Column(
+    SearchTopResultHeroCard(
+        result = com.alananasss.kittytune.domain.TopResult.Artist(user = user, score = 0.0),
+        onPrimaryClick = onArtistClick,
+        onPlayClick = onPlayClick ?: onArtistClick,
+        onSecondaryAction = onArtistClick,
+        isSpotify = isSpotify,
+        showTopResultBadge = true,
+        modifier = modifier,
+    )
+}
+
+fun searchArtistGridColumns(availableWidth: Dp): Int {
+    val contentWidth = (availableWidth - 32.dp).coerceAtLeast(160.dp)
+    return ((contentWidth + 14.dp) / (168.dp + 14.dp)).toInt().coerceIn(2, 5)
+}
+
+fun LazyListScope.searchArtistsGridSection(
+    artists: List<User>,
+    availableWidth: Dp,
+    keyPrefix: String,
+    onArtistClick: (User) -> Unit,
+) {
+    val columns = searchArtistGridColumns(availableWidth)
+    val rows = artists.chunked(columns)
+    items(rows.size, key = { rowIndex -> "$keyPrefix-$rowIndex" }) { rowIndex ->
+        val rowArtists = rows[rowIndex]
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AsyncImage(
-                    model = user.avatarUrl,
-                    contentDescription = user.username,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(68.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            rowArtists.forEach { artist ->
+                SearchArtistGridCard(
+                    user = artist,
+                    onClick = { onArtistClick(artist) },
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.search_top_result),
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = user.username.orEmpty(),
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.3).sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (user.verified) {
-                            Spacer(Modifier.width(6.dp))
-                            Icon(
-                                Icons.Rounded.Verified,
-                                contentDescription = null,
-                                tint = if (isSpotify) Color(0xFF1DB954) else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                    val followers = user.followersCount
-                    if (followers > 0) {
-                        val followersText = when {
-                            followers >= 1_000_000 -> "${followers / 1_000_000}M ${stringResource(R.string.profile_followers)}"
-                            followers >= 1_000 -> "${followers / 1_000}K ${stringResource(R.string.profile_followers)}"
-                            else -> "$followers ${stringResource(R.string.profile_followers)}"
-                        }
-                        Text(
-                            text = followersText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                if (onPlayClick != null) {
-                    FilledIconButton(
-                        onClick = onPlayClick,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-                }
+            }
+            repeat(columns - rowArtists.size) {
+                Spacer(Modifier.weight(1f))
             }
         }
+    }
+}
+
+@Composable
+fun SearchArtistGridCard(
+    user: User,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val profile = com.alananasss.kittytune.ui.common.rememberArtistProfile(user.username)
+        ?.takeIf { com.alananasss.kittytune.data.artist.ArtistReach.plausibleFor(user) }
+    val isVerified = user.verified || profile?.isVerified == true
+    val followersCount = user.followersCount
+    val subtitleText = listOfNotNull(
+        profile?.monthlyListeners?.let { stringResource(R.string.artist_monthly_listeners, it) },
+        followersCount.takeIf { it > 0 }?.let {
+            "${java.text.NumberFormat.getNumberInstance(java.util.Locale.getDefault()).format(it)} ${stringResource(R.string.profile_followers)}"
+        },
+        user.trackCount.takeIf { it > 0 }?.let {
+            "$it ${stringResource(R.string.profile_tracks).lowercase()}"
+        }
+    ).joinToString(" · ").ifBlank { stringResource(R.string.lib_artists) }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .hapticClickable(onClick = onClick)
+            .padding(8.dp),
+    ) {
+        com.alananasss.kittytune.ui.profile.ArtistAvatar(
+            avatarUrl = user.avatarUrl,
+            enableViewer = false,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(CircleShape)
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = user.username ?: stringResource(R.string.unknown_artist),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (isVerified) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    Icons.Rounded.Verified,
+                    contentDescription = null,
+                    tint = if (user.urn?.startsWith("spotify") == true) Color(0xFF1DB954) else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = subtitleText,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

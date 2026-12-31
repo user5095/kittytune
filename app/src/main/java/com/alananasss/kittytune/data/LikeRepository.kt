@@ -3,31 +3,38 @@ package com.alananasss.kittytune.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.alananasss.kittytune.data.network.RetrofitClient
+import com.alananasss.kittytune.data.network.getMePreferMobile
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.data.network.TrackLikeItem
 import com.alananasss.kittytune.data.network.TrackLikeRequest
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.collections.immutable.persistentHashSetOf
+import kotlinx.collections.immutable.toPersistentHashSet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.io.FileWriter
 import java.io.FileReader
-import java.io.BufferedWriter
 import java.io.BufferedReader
 import java.lang.reflect.Type
 
 object LikeRepository {
     private val initialization = com.alananasss.kittytune.core.ProcessInitializer()
+    private val readySignal = CompletableDeferred<Unit>()
+    @Volatile
+    private var loadStarted = false
     private const val PREF_NAME = "soundtune_likes_v3"
     private const val KEY_LIKED_TRACKS = "liked_tracks_full"
+    private const val JUST_LIKED_MS = 2 * 60_000L
     private const val KEY_LIKED_PLAYLISTS = "liked_playlists_ids"
     private const val KEY_LOCALLY_UNLIKED_IDS = "locally_unliked_ids"
     private const val LIKED_TRACKS_FILE = "liked_tracks_v1.json"
@@ -40,18 +47,39 @@ object LikeRepository {
     private var cachedUserId: Long? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val fileWrites = FavoriteWriteQueue(scope)
 
     private val _likedTracks = MutableStateFlow<List<Track>>(emptyList())
     val likedTracks = _likedTracks.asStateFlow()
 
-    private val _likedTrackIds = MutableStateFlow<Set<Long>>(emptySet())
-    val likedTrackIds = _likedTrackIds.asStateFlow()
+    /** A playlist liked here, until the account's own list comes back with it. */
+    data class RecentPlaylistLike(val playlist: com.alananasss.kittytune.domain.Playlist, val likedAt: Long)
 
-    private inline fun updateLikedTracks(crossinline block: (List<Track>) -> List<Track>) {
-        _likedTracks.update { current ->
-            val result = block(current)
-            _likedTrackIds.value = result.mapTo(HashSet(result.size)) { it.id }
-            result
+    private val _recentPlaylistLikes = MutableStateFlow<List<RecentPlaylistLike>>(emptyList())
+
+    /** Changes whenever [recentPlaylistLikes] may have. */
+    val recentPlaylistLikesFlow = _recentPlaylistLikes.asStateFlow()
+
+    /** What the library shows of a like at once, without a copy in the database (see [LocalPlaylistCopy]). */
+    val recentPlaylistLikes: List<RecentPlaylistLike>
+        get() = _recentPlaylistLikes.value.filter { it.playlist.id in _likedPlaylists.value }
+
+    fun rememberPlaylistLike(playlist: com.alananasss.kittytune.domain.Playlist) {
+        val like = RecentPlaylistLike(playlist.copy(tracks = null), System.currentTimeMillis())
+        _recentPlaylistLikes.update { recent -> recent.filter { it.playlist.id != playlist.id } + like }
+    }
+
+    private val _likedTrackIds = MutableStateFlow(persistentHashSetOf<Long>())
+    val likedTrackIds: kotlinx.coroutines.flow.StateFlow<Set<Long>> = _likedTrackIds.asStateFlow()
+
+    private val likesLock = Any()
+
+    private fun updateLikedTracks(block: (List<Track>) -> List<Track>) = synchronized(likesLock) {
+        val current = _likedTracks.value
+        val result = block(current)
+        if (result !== current) {
+            _likedTrackIds.value = result.map { it.id }.toPersistentHashSet()
+            _likedTracks.value = result
         }
     }
 
@@ -84,29 +112,60 @@ object LikeRepository {
     /** Whether [init] ran in this process (likes loaded from storage). */
     val isReady: Boolean get() = initialization.isInitialized
 
-    fun init(context: Context) = initialization.initialize {
-        appContext = context.applicationContext
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        api = RetrofitClient.create(context)
-        playerPrefs = com.alananasss.kittytune.data.local.PlayerPreferences(context)
-        loadFromStorage()
-        _likedTrackIds.value = _likedTracks.value.mapTo(HashSet(_likedTracks.value.size)) { it.id }
-        scope.launch {
-            loadFromStorage()
-            com.alananasss.kittytune.data.sync.SyncLikes.seedMissing()
-            com.alananasss.kittytune.data.sync.SyncLikes.seedMissingPlaylists()
+    suspend fun awaitReady() {
+        if (isReady || !loadStarted) return
+        withTimeoutOrNull(5_000L) {
+            readySignal.await()
+        }
+    }
+
+    internal fun lastSyncedUserId(): Long? =
+        if (::prefs.isInitialized) prefs.getLong("last_synced_user_id", -1L).takeIf { it > 0L } else null
+
+    internal fun snapshotBlacklist(): Set<Long> =
+        if (::prefs.isInitialized) getBlacklist() else emptySet()
+
+    fun init(context: Context) {
+        loadStarted = true
+        initialization.initialize {
+            appContext = context.applicationContext
+            prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            api = RetrofitClient.create(context)
+            playerPrefs = com.alananasss.kittytune.data.local.PlayerPreferences(context)
+            try {
+                loadFromStorage()
+            } finally {
+                readySignal.complete(Unit)
+            }
+            scope.launch {
+                com.alananasss.kittytune.data.sync.SyncLikes.seedAllMissing()
+            }
         }
     }
 
     /** Prewarm without exposing partially loaded likes to callers of init. */
     fun preload(context: Context) {
+        loadStarted = true
         scope.launch { init(context.applicationContext) }
+    }
+
+    private val serviceCommands = kotlinx.coroutines.sync.Mutex()
+
+    internal suspend fun awaitTracks(context: Context): List<Track> {
+        if (!isReady) kotlinx.coroutines.withContext(Dispatchers.IO) { init(context.applicationContext) }
+        return likedTracks.value
+    }
+
+    // Widget and Media3 commands may arrive before the first activity is created.
+    internal suspend fun toggleFromService(context: Context, track: Track) = serviceCommands.withLock {
+        awaitTracks(context)
+        if (isTrackLiked(track.id)) removeLike(track.id) else addLike(track)
     }
 
     private suspend fun getUserId(): Long? {
         if (cachedUserId != null) return cachedUserId
         return try {
-            val me = api.getMe()
+            val me = api.getMePreferMobile()
             cachedUserId = me.id
             me.id
         } catch (e: Exception) {
@@ -117,21 +176,17 @@ object LikeRepository {
     fun addLike(track: Track) {
         removeFromBlacklist(track.id)
 
-        updateLikedTracks { current ->
-            val safeSource = track.source ?: "soundcloud"
-            if (current.any { it.id == track.id }) {
-                current
-            } else {
-                val newTrack = track.copy(
-                    isLiked = true,
-                    source = safeSource,
-                    likedAt = System.currentTimeMillis()
-                )
-                (listOf(newTrack) + current).sortedByDescending { it.likedAt ?: 0L }
+        val added = synchronized(likesLock) {
+            val ids = _likedTrackIds.value
+            if (track.id in ids) false else {
+                val newTrack = track.copy(isLiked = true, source = track.source ?: "soundcloud", likedAt = System.currentTimeMillis())
+                val updated = insertLike(_likedTracks.value, newTrack) { it.likedAt ?: 0L }
+                _likedTrackIds.value = ids.add(track.id)
+                _likedTracks.value = updated
+                true
             }
         }
-
-        saveLikedTracks()
+        if (added) saveLikedTracks()
         com.alananasss.kittytune.data.sync.SyncLikes.record(track.id, liked = true, track = track)
 
         scope.launch {
@@ -206,7 +261,7 @@ object LikeRepository {
             byId.values.sortedByDescending { it.likedAt ?: 0L }
         }
         saveLikedTracks()
-        toLike.forEach { com.alananasss.kittytune.data.sync.SyncLikes.record(it.id, liked = true, track = it) }
+        com.alananasss.kittytune.data.sync.SyncLikes.recordBulk(toLike, now)
 
         val soundCloudLikeable = toLike.filter { track ->
             track.id > 0 &&
@@ -280,7 +335,7 @@ object LikeRepository {
         updateLikedTracks { it.filterNot { t -> t.id == trackId } }
 
         saveLikedTracks()
-        com.alananasss.kittytune.data.sync.SyncLikes.record(trackId, liked = false, track = null)
+        com.alananasss.kittytune.data.sync.SyncLikes.record(trackId, liked = false, track = targetTrack)
 
         if (isVk) {
             scope.launch {
@@ -349,7 +404,12 @@ object LikeRepository {
             (currentLiked - ids)
         }
 
-        _likedPlaylists.value = ids + preservedLocalIds
+        // SoundCloud takes a moment to list a like: one made just now is not gone because it is missing there.
+        val justLiked = System.currentTimeMillis() - JUST_LIKED_MS
+        _recentPlaylistLikes.update { recent ->
+            recent.filter { it.playlist.id !in ids && it.playlist.id in currentLiked && it.likedAt > justLiked }
+        }
+        _likedPlaylists.value = ids + preservedLocalIds + _recentPlaylistLikes.value.map { it.playlist.id }
         saveLikedPlaylists()
     }
 
@@ -429,24 +489,21 @@ object LikeRepository {
     }
 
     fun replaceAllLikes(serverTracks: List<Track>, currentUserId: Long? = null) {
-        if (currentUserId != null) {
-            val lastUserId = prefs.getLong("last_synced_user_id", -1L)
-            if (lastUserId != -1L && lastUserId != currentUserId) {
-                prefs.edit().remove(KEY_LOCALLY_UNLIKED_IDS).apply()
-            }
-            prefs.edit().putLong("last_synced_user_id", currentUserId).apply()
-            cachedUserId = currentUserId
-        }
+        syncUserBookkeeping(currentUserId)
 
+        val maxAllowedTime = System.currentTimeMillis() + 86_400_000L
         updateLikedTracks { currentLocalList ->
             val blacklist = getBlacklist()
 
             val serverList = serverTracks
                 .filter { !blacklist.contains(it.id) }
-                .map { it.copy(isLiked = true) }
+                .map { t ->
+                    val validLikedAt = t.likedAt?.takeIf { it in 1..maxAllowedTime }
+                    t.copy(isLiked = true, likedAt = validLikedAt)
+                }
 
             val localNonSoundcloud = currentLocalList.filter {
-                (it.source != "soundcloud" || it.id <= 0L) && !blacklist.contains(it.id)
+                ((it.source != null && it.source != "soundcloud") || it.id <= 0L) && !blacklist.contains(it.id)
             }
 
             val combined = localNonSoundcloud + serverList
@@ -455,14 +512,103 @@ object LikeRepository {
                 .groupBy { it.id }
                 .map { (_, tracks) -> tracks.maxByOrNull { it.likedAt ?: 0L }!! }
 
-            mergedAndDeduplicated.sortedByDescending { it.likedAt ?: System.currentTimeMillis() }
+            com.alananasss.kittytune.domain.TrackCompaction.compact(mergedAndDeduplicated)
+                .sortedByDescending { it.likedAt ?: 0L }
         }
 
         saveLikedTracks()
         _isSyncing.value = false
         scope.launch {
-            com.alananasss.kittytune.data.sync.SyncLikes.seedMissing()
+            com.alananasss.kittytune.data.sync.SyncLikes.seedAllMissing()
         }
+    }
+
+    internal fun applyDeltaLikes(
+        outcome: LikesDeltaSync.Outcome,
+        currentUserId: Long,
+    ) {
+        val switchedAccount = syncUserBookkeeping(currentUserId)
+        val fullReplace = switchedAccount || !outcome.baselineMatchedUser
+        if (!fullReplace && !outcome.hasChanges) {
+            _isSyncing.value = false
+            return
+        }
+
+        val maxAllowedTime = System.currentTimeMillis() + 86_400_000L
+        updateLikedTracks { currentLocalList ->
+            val blacklist = getBlacklist()
+            val addedClean = outcome.addedTracks
+                .filter { !blacklist.contains(it.id) }
+                .map { t ->
+                    val validLikedAt = t.likedAt?.takeIf { it in 1..maxAllowedTime }
+                    t.copy(isLiked = true, likedAt = validLikedAt)
+                }
+
+            val merged = if (fullReplace) {
+                val addedIds = addedClean.mapTo(HashSet(addedClean.size)) { it.id }
+                val foreignKept = currentLocalList.filter {
+                    ((it.source != null && it.source != "soundcloud") || it.id <= 0L) &&
+                        !blacklist.contains(it.id) &&
+                        it.id !in addedIds
+                }.map { t ->
+                    t.copy(likedAt = t.likedAt?.takeIf { it in 1..maxAllowedTime })
+                }
+                foreignKept + addedClean
+            } else {
+                val slimmer = LibraryTrackSlimmer()
+                val byId = LinkedHashMap<Long, Track>(currentLocalList.size + addedClean.size)
+                for (existing in currentLocalList) {
+                    val isForeign = (existing.source != null && existing.source != "soundcloud") || existing.id <= 0L
+                    if (existing.id in blacklist) continue
+                    if (!isForeign && outcome.canRemove(existing)) continue
+                    val updatedTs = if (!isForeign) outcome.updatedTimestamps[existing.id] else null
+                    val validTs = (updatedTs ?: existing.likedAt)?.takeIf { it in 1..maxAllowedTime }
+                    val slimmed = if (!isForeign && (existing.media != null || existing.description != null || existing.tagList != null)) {
+                        slimmer.slim(existing)
+                    } else {
+                        existing
+                    }
+                    byId[existing.id] = if (updatedTs != null) {
+                        slimmed.copy(
+                            isLiked = true,
+                            source = if (!isForeign) (existing.source ?: "soundcloud") else existing.source,
+                            likedAt = validTs,
+                        )
+                    } else if (validTs != slimmed.likedAt || slimmed !== existing) {
+                        slimmed.copy(likedAt = validTs)
+                    } else {
+                        slimmed
+                    }
+                }
+                for (added in addedClean) {
+                    byId[added.id] = added
+                }
+                byId.values.toList()
+            }
+
+            com.alananasss.kittytune.domain.TrackCompaction.compact(merged)
+                .sortedByDescending { it.likedAt ?: 0L }
+        }
+
+        saveLikedTracks()
+        _isSyncing.value = false
+        if (fullReplace || outcome.addedTracks.isNotEmpty()) {
+            scope.launch {
+                com.alananasss.kittytune.data.sync.SyncLikes.seedAllMissing()
+            }
+        }
+    }
+
+    private fun syncUserBookkeeping(currentUserId: Long?): Boolean {
+        if (currentUserId == null) return false
+        val lastUserId = prefs.getLong("last_synced_user_id", -1L)
+        val switched = lastUserId != -1L && lastUserId != currentUserId
+        if (switched) {
+            prefs.edit().remove(KEY_LOCALLY_UNLIKED_IDS).apply()
+        }
+        prefs.edit().putLong("last_synced_user_id", currentUserId).apply()
+        cachedUserId = currentUserId
+        return switched
     }
 
     fun likedTrackIds(): Set<Long> = _likedTrackIds.value
@@ -509,6 +655,12 @@ object LikeRepository {
                 if (existing != null) {
                     trackMap[track.id] = existing.copy(
                         isLiked = true,
+                        title = track.title ?: existing.title,
+                        artworkUrl = track.artworkUrl ?: existing.artworkUrl,
+                        durationMs = track.durationMs ?: existing.durationMs,
+                        user = track.user ?: existing.user,
+                        publisherMetadata = track.publisherMetadata ?: existing.publisherMetadata,
+                        artists = track.artists ?: existing.artists,
                         source = safeSource,
                         likedAt = likedAtMs.takeIf { t -> t > 0 } ?: existing.likedAt ?: now,
                     )
@@ -565,9 +717,11 @@ object LikeRepository {
     }
 
     fun clear() {
+        com.alananasss.kittytune.data.sync.SyncLikes.discardPendingLikes()
+        pendingSaves.request()
         cachedUserId = null
-        _likedTracks.value = emptyList()
-        _likedTrackIds.value = emptySet()
+        _recentPlaylistLikes.value = emptyList()
+        updateLikedTracks { emptyList() }
         _likedPlaylists.value = emptySet()
         _isSyncing.value = false
         prefs.edit()
@@ -576,10 +730,11 @@ object LikeRepository {
             .remove(KEY_LOCALLY_UNLIKED_IDS)
             .remove("last_synced_user_id")
             .apply()
-        scope.launch(Dispatchers.IO) {
+        fileWrites.enqueue {
             synchronized(fileLock) {
                 try {
                     val file = File(appContext.filesDir, LIKED_TRACKS_FILE)
+                    snapshot = FavoriteSnapshot()
                     if (file.exists()) file.delete()
                     val tmpFile = File(appContext.filesDir, "$LIKED_TRACKS_FILE.tmp")
                     if (tmpFile.exists()) tmpFile.delete()
@@ -594,30 +749,48 @@ object LikeRepository {
         _isSyncing.value = isSync
     }
 
+    /**
+     * Replaces a temporary ~30s Go+ snippet duration on a liked track once ExoPlayer
+     * resolves the real full duration (> 45s) so it never stays stuck at 0:30 (#85).
+     */
+    fun healSnippetDuration(trackId: Long, realDurationMs: Long) {
+        if (realDurationMs <= 45_000L || !isReady) return
+        val existing = _likedTracks.value.firstOrNull { it.id == trackId } ?: return
+        if (existing.actualDurationMs > 45_000L) return
+        val healed = existing.copy(
+            fullDuration = realDurationMs,
+            durationMs = realDurationMs,
+        )
+        updateLikedTracks { list ->
+            list.map { if (it.id == trackId) healed else it }
+        }
+        saveLikedTracks()
+    }
+
+    private var snapshot = FavoriteSnapshot<Track>()
+    private val pendingSaves = SaveGeneration()
+
     private fun saveLikedTracks() {
-        val tracks = _likedTracks.value
-        scope.launch(Dispatchers.IO) {
+        val ticket = pendingSaves.request()
+        fileWrites.enqueue {
             synchronized(fileLock) {
+                if (!pendingSaves.isCurrent(ticket)) return@synchronized
+                val tracks = _likedTracks.value
                 try {
                     val file = File(appContext.filesDir, LIKED_TRACKS_FILE)
-                    val tmpFile = File(appContext.filesDir, "$LIKED_TRACKS_FILE.tmp")
-                    FileWriter(tmpFile).use { fileWriter ->
-                        BufferedWriter(fileWriter).use { bufferedWriter ->
-                            val safeTracks = (tracks as? List<*>)?.filterIsInstance<Track>() ?: emptyList()
-                            gson.toJson(safeTracks, bufferedWriter)
-                        }
-                    }
-                    if (tmpFile.exists()) {
-                        if (file.exists()) {
-                            file.delete()
-                        }
-                        tmpFile.renameTo(file)
-                    }
+                    snapshot.save(file, tracks) { items, writer -> gson.toJson(items, writer) }
+                    // Keep the legacy copy until its replacement has been committed.
+                    if (prefs.contains(KEY_LIKED_TRACKS)) prefs.edit().remove(KEY_LIKED_TRACKS).apply()
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
             }
         }
+    }
+
+    internal fun restorePlaylistLikes(ids: Set<Long>) {
+        _likedPlaylists.value = _likedPlaylists.value + ids
+        saveLikedPlaylists()
     }
 
     private fun saveLikedPlaylists() {
@@ -648,7 +821,6 @@ object LikeRepository {
                 try {
                     loadedList = gson.fromJson<Array<Track>>(json, Array<Track>::class.java)?.filterNotNull()
                     loadedLegacyPreferences = loadedList != null
-                    prefs.edit().remove(KEY_LIKED_TRACKS).apply()
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
@@ -657,8 +829,7 @@ object LikeRepository {
 
         if (loadedList != null) {
             val restored = prepareStoredLikes(loadedList, getBlacklist(), System.currentTimeMillis())
-            _likedTracks.value = restored.tracks
-            _likedTrackIds.value = restored.tracks.mapTo(HashSet(restored.tracks.size)) { it.id }
+            updateLikedTracks { com.alananasss.kittytune.domain.TrackCompaction.compact(restored.tracks) }
             if (restored.changed || loadedLegacyPreferences) saveLikedTracks()
         }
 

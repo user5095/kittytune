@@ -34,6 +34,7 @@ import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.alananasss.kittytune.data.network.RetrofitClient
+import com.alananasss.kittytune.data.network.fetchTrackByIdMobile
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import com.alananasss.kittytune.data.local.AppDatabase
@@ -254,13 +255,21 @@ object MusicManager {
             _player2?.setSeekParameters(SeekParameters.EXACT)
             _player2?.addListener(createPlayerListener(1))
             UsbAudioManager.findUsbDac()?.let { _player2?.setPreferredAudioDevice(it) }
+            if (alarmRouting) _player2?.let(::applyAlarmRouting)
             // The second deck is created lazily (first crossfade): give it the saved skip-silence state too.
             applySkipSilenceSettings()
         }
         return _player2!!
     }
 
-    var currentTrack: Track? = null
+    private val _currentTrackFlow = MutableStateFlow<Track?>(null)
+    val currentTrackFlow = _currentTrackFlow.asStateFlow()
+
+    var currentTrack: Track?
+        get() = _currentTrackFlow.value
+        set(value) {
+            _currentTrackFlow.value = value
+        }
 
     val isLoadingTrackFlow = MutableStateFlow(false)
     var isLoadingTrack: Boolean
@@ -285,13 +294,15 @@ object MusicManager {
         }
     var pendingSeekPositionMs: Long? = null
 
-    private val drmTokenCache = ConcurrentHashMap<Long, String>()
+    private val drmTokenCache = ConcurrentHashMap<Long, DrmAuthorization>()
 
-    fun putDrmToken(trackId: Long, token: String) {
-        drmTokenCache[trackId] = token
+    /** [transcodingUrl] lets the player obtain a new license token whenever it needs another key. */
+    fun putDrmToken(trackId: Long, token: String, transcodingUrl: String? = null) {
+        drmTokenCache[trackId] = appContext?.let { StreamResolver.drmAuthorization(it, token, transcodingUrl) }
+            ?: DrmAuthorization(token)
     }
 
-    fun getDrmToken(trackId: Long): String? = drmTokenCache[trackId]
+    fun getDrmToken(trackId: Long): String? = drmTokenCache[trackId]?.token
 
     fun clearDrmToken(trackId: Long) {
         drmTokenCache.remove(trackId)
@@ -306,10 +317,47 @@ object MusicManager {
     private var playersPausedForFocus = emptyList<ExoPlayer>()
 
     private fun shouldManageAudioFocus(): Boolean =
-        androidAutoProjected || audioFocusPreferences?.getPauseOnAudioFocusLoss() == true
+        alarmRouting || androidAutoProjected || audioFocusPreferences?.getPauseOnAudioFocusLoss() == true
+
+    /** While an alarm rings, the music is an alarm to the system: its volume, its way through "do not disturb". */
+    private var alarmRouting = false
+
+    fun setAlarmRouting(enabled: Boolean) {
+        if (alarmRouting == enabled) return
+        alarmRouting = enabled
+        listOfNotNull(_player1, _player2).forEach(::applyAlarmRouting)
+        if (!enabled) abandonAudioFocus()
+        updateAudioFocus()
+    }
+
+    private fun applyAlarmRouting(deck: ExoPlayer) {
+        deck.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(if (alarmRouting) C.USAGE_ALARM else C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .build(),
+            false,
+        )
+        // Android refuses a track whose session still holds one of another usage, as the one being replaced does for a
+        // moment: the music would stop there. In this order, or the new session could begin with the old usage.
+        deck.setAudioSessionId(androidx.media3.common.util.Util.generateAudioSessionIdV21(appContext ?: return))
+        // Headphones running out of battery are no reason to sleep in.
+        deck.setHandleAudioBecomingNoisy(!alarmRouting)
+        deck.setPreferredAudioDevice(if (alarmRouting) null else UsbAudioManager.findUsbDac())
+    }
+
+    /** Sound is coming out, as the engine sees it. */
+    val isAudible: Boolean get() = _player1 != null && player.isPlaying && player.currentPosition > 0
+
+    /** The last song is over and no other is on its way. */
+    val isQueueOver: Boolean get() = _player1 != null && !isLoadingTrack && player.playbackState == Player.STATE_ENDED
+
+    fun pauseIfPlaying() {
+        if (listOfNotNull(_player1, _player2).any { it.playWhenReady }) playWhenReadyRequested = false
+    }
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        if (!hasAudioFocus || !shouldManageAudioFocus()) return@OnAudioFocusChangeListener
+        if (alarmRouting || !hasAudioFocus || !shouldManageAudioFocus()) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 playersPausedForFocus = emptyList()
@@ -497,7 +545,7 @@ object MusicManager {
     private val _trackUpdatedFlow = MutableSharedFlow<Track>(extraBufferCapacity = 1)
     val trackUpdatedFlow = _trackUpdatedFlow.asSharedFlow()
 
-    private val _trackDeletedFlow = MutableSharedFlow<Long>(extraBufferCapacity = 1)
+    private val _trackDeletedFlow = MutableSharedFlow<Long>(extraBufferCapacity = 64)
     val trackDeletedFlow = _trackDeletedFlow.asSharedFlow()
 
     private val _playlistDeletedFlow = MutableSharedFlow<Long>(extraBufferCapacity = 1)
@@ -511,21 +559,31 @@ object MusicManager {
     fun updateTrackMetadata(updatedTrack: Track) {
         if (currentTrack?.id == updatedTrack.id) {
             currentTrack = updatedTrack
+            val title = updatedTrack.title ?: "Unknown"
             val artist = updatedTrack.displayArtist.ifBlank { updatedTrack.user?.username ?: "Unknown" }
-            val mediaMetadata = androidx.media3.common.MediaMetadata.Builder()
-                .setTitle(updatedTrack.title ?: "Unknown")
-                .setArtist(artist)
-                .setSubtitle(artist)
-                .setIsPlayable(true)
-                .setMediaType(androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC)
-                .setArtworkUri(if (updatedTrack.artworkUrl != null) android.net.Uri.parse(updatedTrack.artworkUrl) else null)
-                .apply {
-                    (updatedTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }
-                        ?: updatedTrack.publisherMetadata?.releaseTitle?.takeIf { it.isNotBlank() })?.let { setAlbumTitle(it) }
-                }
-                .build()
+            val albumTitle = updatedTrack.publisherMetadata?.albumTitle?.takeIf { it.isNotBlank() }
+                ?: updatedTrack.publisherMetadata?.releaseTitle?.takeIf { it.isNotBlank() }
             try {
                 player.currentMediaItem?.let { currentMediaItem ->
+                    val mediaMetadata = currentMediaItem.mediaMetadata.buildUpon()
+                        .setTitle(title)
+                        .setDisplayTitle(title)
+                        .setArtist(artist)
+                        .setSubtitle(artist)
+                        .setIsPlayable(true)
+                        .setMediaType(androidx.media3.common.MediaMetadata.MEDIA_TYPE_MUSIC)
+                        .apply {
+                            if (updatedTrack.artworkUrl != null) {
+                                setArtworkUri(android.net.Uri.parse(updatedTrack.artworkUrl))
+                            }
+                            if (albumTitle != null) {
+                                setAlbumTitle(albumTitle)
+                            }
+                            if (updatedTrack.actualDurationMs > 0L) {
+                                setDurationMs(updatedTrack.actualDurationMs)
+                            }
+                        }
+                        .build()
                     val updatedMediaItem = currentMediaItem.buildUpon()
                         .setMediaMetadata(mediaMetadata)
                         .build()
@@ -559,6 +617,13 @@ object MusicManager {
     var onTrackChange: ((Track) -> Unit)? = null
 
     private var preloadedTrack: Track? = null
+
+    /** Called on Main before deleting a migrated source that a deck could reopen on seek. */
+    internal fun retainsDownloadedTrack(trackId: Long): Boolean = listOfNotNull(_player1, _player2).any { deck ->
+        (0 until deck.mediaItemCount).any { index ->
+            deck.getMediaItemAt(index).mediaId.removePrefix("yt_").toLongOrNull() == trackId
+        }
+    }
 
     private val aiDetectionProcessors = listOf(AiDetectionAudioProcessor(), AiDetectionAudioProcessor())
     /** The creative effects of each deck, as one set the export renderer builds too. */
@@ -636,6 +701,11 @@ object MusicManager {
     var onNextClick: (() -> Unit)? = null
     var onPreviousClick: (() -> Unit)? = null
     var onShuffleClick: (() -> Unit)? = null
+    var onRepeatClick: (() -> Unit)? = null
+
+    /** Shuffle and repeat as the queue's owner knows them now; the saved preferences are written a moment later. */
+    var shuffleState: (() -> Boolean)? = null
+    var repeatState: (() -> String)? = null
     private var rainPlayer: RainPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -660,8 +730,10 @@ object MusicManager {
         UsbAudioManager.onUsbDacDisconnectedWhileActive = { pause() }
         UsbAudioManager.onReconfigureRequested = { reconfigureActiveSink() }
         UsbAudioManager.onPreferredDeviceChanged = { dac ->
-            _player1?.setPreferredAudioDevice(dac)
-            _player2?.setPreferredAudioDevice(dac)
+            if (!alarmRouting) {
+                _player1?.setPreferredAudioDevice(dac)
+                _player2?.setPreferredAudioDevice(dac)
+            }
         }
 
         scope.launch {
@@ -750,22 +822,11 @@ object MusicManager {
                                     val localTrack = selected?.let { track ->
                                         db.getTrack(trackId)?.takeIf { it.matchesPlayback(track) }
                                     }
-                                    if (localTrack != null && localTrack.localAudioPath.isNotEmpty()) {
-                                        if (localTrack.localAudioPath.startsWith("exo_cache://")) {
-                                            val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
-                                            val parsedTrackId = parts[0].toLongOrNull()
-                                            val cachedStreamUrl = parts.getOrNull(1)
-
-                                            if (parsedTrackId != null && !cachedStreamUrl.isNullOrEmpty()) {
-                                                streamUrl = cachedStreamUrl
-                                            }
-                                        } else {
-                                            val isContentUri = localTrack.localAudioPath.startsWith("content://")
-                                            val fileExists = if (isContentUri) true else java.io.File(localTrack.localAudioPath).exists()
-                                            if (fileExists) {
-                                                streamUrl = localTrack.localAudioPath
-                                            }
-                                        }
+                                    val savedAudio = localTrack?.let { DownloadHealth.playablePath(context, it) }
+                                    if (savedAudio != null) {
+                                        streamUrl = if (savedAudio.startsWith(HlsDownload.SCHEME)) {
+                                            OfflineDrmLicenses.resolve(context, savedAudio)?.url
+                                        } else savedAudio
                                     }
                                 } catch (e: Exception) {
                                     e.printStackTrace()
@@ -790,8 +851,7 @@ object MusicManager {
                                         val idIsSoundCloud = trackToResolve?.isSoundCloudCatalogTrack ?: true
                                         if (needsFullTrack && trackId > 0 && idIsSoundCloud) {
                                             val api = RetrofitClient.create(context)
-                                            val tracks = api.getTracksByIds(trackId.toString())
-                                            val fetchedTrack = tracks.firstOrNull { it.id == trackId }
+                                            val fetchedTrack = api.fetchTrackByIdMobile(trackId, trackToResolve?.secretToken)
 
                                             if (fetchedTrack != null) {
                                                 trackToResolve = fetchedTrack
@@ -806,7 +866,7 @@ object MusicManager {
                                             streamUrl = resolved?.url
 
                                             if (resolved?.isDrmProtected == true && resolved.licenseAuthToken != null) {
-                                                putDrmToken(trackId, resolved.licenseAuthToken)
+                                                putDrmToken(trackId, resolved.licenseAuthToken, resolved.transcodingUrl)
                                                 Log.d("MusicManager", "DRM token cached for track $trackId")
                                             } else {
                                                 clearDrmToken(trackId)
@@ -849,10 +909,7 @@ object MusicManager {
                         // Unresolved media-session items still need the legacy offline lookup.
                         runBlocking(Dispatchers.IO) {
                             val localTrack = AppDatabase.getDatabase(context).downloadDao().getTrack(trackId)
-                            val path = localTrack?.localAudioPath
-                            val token = path?.takeIf { it.startsWith("exo_cache://") }
-                                ?.removePrefix("exo_cache://")?.split("::", limit = 3)?.getOrNull(2)
-                            token?.takeIf { it.isNotEmpty() }?.let {
+                            OfflineDrmLicenses.resolve(context, localTrack?.localAudioPath, waitForRenewal = false)?.license?.let {
                                 android.util.Base64.decode(it, android.util.Base64.NO_WRAP)
                             }
                         }
@@ -874,9 +931,9 @@ object MusicManager {
                 } else if (finalToken != null ||
                     (mediaItem.localConfiguration?.uri?.scheme == "soundtune" &&
                         mediaItem.localConfiguration?.uri?.host == "track")) {
+                    val prepared = trackId?.let { drmTokenCache[it] }
                     val callback = SoundCloudDrmCallback(
-                        finalToken.orEmpty(),
-                        licenseAuthTokenProvider = { trackId?.let { getDrmToken(it) } }
+                        authorization = { trackId?.let { drmTokenCache[it] } ?: prepared }
                     )
                     return DefaultDrmSessionManager.Builder()
                         .setUuidAndExoMediaDrmProvider(
@@ -955,7 +1012,7 @@ object MusicManager {
                                     earrapeProcessors[index], monoProcessors[index], vinylLoFiProcessors[index],
                                     gramophoneProcessors[index], megaphoneProcessors[index], chiptuneProcessors[index],
                                     vintageMp3Processors[index]
-                                )), safetyLimiterProcessors[index]
+                                ), fxDecks[index]), safetyLimiterProcessors[index]
                             )
 
                             return DefaultAudioSink.Builder(context)
@@ -1918,7 +1975,7 @@ object MusicManager {
     private fun requestedPlaybackParameters(fallback: PlaybackParameters): PlaybackParameters {
         if (bitPerfectBlocksResample) return PlaybackParameters.DEFAULT
         val effects = lastEffectsState ?: return fallback
-        return PlaybackParameters(effects.speed, if (effects.isPitchEnabled) effects.speed else 1f)
+        return PlaybackParameters(effects.speed, effects.playbackPitch)
     }
 
     fun applyEffects(state: AudioEffectsState) {
@@ -1931,9 +1988,15 @@ object MusicManager {
                 _player2?.playbackParameters = PlaybackParameters(1f, 1f)
             } catch (_: Exception) {}
         } else {
-            val pitch = if (state.isPitchEnabled) state.speed else 1f
-            _player1?.playbackParameters = PlaybackParameters(state.speed, pitch)
-            _player2?.playbackParameters = PlaybackParameters(state.speed, pitch)
+            val pitch = state.playbackPitch
+            fun applyTo(player: androidx.media3.common.Player?) {
+                val current = player?.playbackParameters ?: return
+                if (current.speed != state.speed || current.pitch != pitch) {
+                    player.playbackParameters = PlaybackParameters(state.speed, pitch)
+                }
+            }
+            applyTo(_player1)
+            applyTo(_player2)
         }
 
         appContext?.let { ctx ->
@@ -1942,7 +2005,7 @@ object MusicManager {
             hapticMgr.bassBoostMultiplier = if (state.isBassBoostEnabled) (1.0f + state.bassBoostIntensity * 0.8f) else 1.0f
         }
 
-        fxDecks.forEach { it.applyEffects(state) }
+        fxDecks.forEach { it.publish(state) }
         normalizerProcessors.forEach {
             it.setParameters(state.isNormalizationEnabled, state.normalizationLevel)
         }

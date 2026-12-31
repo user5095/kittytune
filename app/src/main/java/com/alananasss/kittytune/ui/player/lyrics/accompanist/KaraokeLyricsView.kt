@@ -66,6 +66,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.absoluteValue
+import kotlin.math.roundToInt
 import com.alananasss.kittytune.ui.player.lyrics.revealWhenPlaced
 import com.alananasss.kittytune.ui.player.lyrics.returnToLine
 import com.alananasss.kittytune.ui.player.lyrics.LyricsScrolling
@@ -239,16 +240,23 @@ fun KaraokeLyricsView(
 
     val firstLine = lyrics.lines.firstOrNull()
 
-    val haveDotsIntro by remember(firstLine) {
-        derivedStateOf {
-            if (firstLine == null) false
-            else (firstLine.start > 5000)
+    val haveDotsIntro = firstLine != null && firstLine.start > 5000
+    val boundaries = remember(lyrics.lines, effectiveEndTimes) {
+        FocusBoundaries(
+            IntArray(lyrics.lines.size) { lyrics.lines[it].start },
+            IntArray(lyrics.lines.size) { lyrics.lines[it].end },
+            effectiveEndTimes,
+        )
+    }
+    val focusTime by remember(boundaries) {
+        derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy()) {
+            boundaries.at(latestPosition())
         }
     }
 
-    val lyricsFocusState by remember(lyrics, effectiveEndTimes, accompanimentToMainMap, haveDotsIntro) {
+    val lyricsFocusState by remember(lyrics, effectiveEndTimes, accompanimentToMainMap, boundaries) {
         derivedStateOf {
-            val time = latestPosition()
+            val time = focusTime
             val activeIndex = lyrics.lines.indices.findLast { idx ->
                 time >= lyrics.lines[idx].start && time < effectiveEndTimes[idx]
             }
@@ -274,9 +282,12 @@ fun KaraokeLyricsView(
             val activeInterludeIndex = lyrics.lines.indices.find { index ->
                 val line = lyrics.lines[index]
                 val previousLine = lyrics.lines.getOrNull(index - 1)
-                previousLine != null && (line.start - previousLine.end > 5000) && time in previousLine.end..line.start
+                previousLine != null && (line.start - previousLine.end > 5000) &&
+                    time >= previousLine.end &&
+                    time < com.alananasss.kittytune.ui.player.lyrics.GapEnvelope(previousLine.end.toLong(), line.start.toLong()).goneAtMs
             }
-            val activeIntro = haveDotsIntro && time in 0 until (firstLine?.start ?: 0)
+            val activeIntro = haveDotsIntro && firstLine != null &&
+                time < com.alananasss.kittytune.ui.player.lyrics.GapEnvelope(0L, firstLine.start.toLong()).goneAtMs
 
             FocusState(first, result.toList().sorted(), activeInterludeIndex, activeIntro)
         }
@@ -406,15 +417,31 @@ fun KaraokeLyricsView(
                     .drawWithCache {
                         onDrawWithContent {
                             drawContent()
-                            val topFade = 20.dp.toPx() / size.height
-                            val bottomFade = 100.dp.toPx() / size.height
-                            drawRect(
-                                brush = Brush.verticalGradient(
+                            val height = size.height.coerceAtLeast(1f)
+                            val maxTopFadePx = 20.dp.toPx()
+                            val topFadePx = if (startsAtTop && listState.firstVisibleItemIndex == 0) {
+                                listState.firstVisibleItemScrollOffset.toFloat().coerceIn(0f, maxTopFadePx)
+                            } else {
+                                maxTopFadePx
+                            }
+                            val topFade = (topFadePx / height).coerceIn(0f, 0.49f)
+                            val bottomFade = (100.dp.toPx() / height).coerceIn(0f, 0.49f)
+                            val brush = if (topFade > 0.001f) {
+                                Brush.verticalGradient(
                                     0f to Color.Transparent,
                                     topFade to Color.Black,
                                     1f - bottomFade to Color.Black,
                                     1f to Color.Transparent
-                                ),
+                                )
+                            } else {
+                                Brush.verticalGradient(
+                                    0f to Color.Black,
+                                    1f - bottomFade to Color.Black,
+                                    1f to Color.Transparent
+                                )
+                            }
+                            drawRect(
+                                brush = brush,
                                 blendMode = BlendMode.DstIn
                             )
                         }
@@ -572,6 +599,12 @@ fun KaraokeLyricsView(
                                 easing = FastOutSlowInEasing,
                             ),
                         )
+                        // Every new radius makes the GPU blur the line again, and all visible lines change theirs
+                        // together: a tablet shows a dozen. Half-pixel steps look the same for a fraction of the work.
+                        val steppedBlur = remember(blurRadiusState) {
+                            derivedStateOf { steppedBlurRadius(blurRadiusState.value) }
+                        }
+                        val blurRadius = remember(steppedBlur) { { steppedBlur.value } }
 
                         when (line) {
                             is KaraokeLine -> {
@@ -596,17 +629,18 @@ fun KaraokeLyricsView(
                                     // isCurrentFocusLine gates the time read: only the line being
                                     // sung reads the clock here, the rest of the items do not
                                     // recompose on every frame of playback.
-                                    val currentKaraokeSweep = if (karaokeSweepSpec != null && isCurrentFocusLine) {
-                                        val now = timeProvider()
-                                        now >= line.start && now < line.end
-                                    } else false
+                                    val isSung by remember(line, timeProvider) {
+                                        derivedStateOf { timeProvider() in line.start until line.end }
+                                    }
+                                    val currentKaraokeSweep =
+                                        karaokeSweepSpec != null && isCurrentFocusLine && isSung
                                     LyricsLineItem(
                                         isFocused = isCurrentFocusLine,
                                         isRightAligned = isVisualRightAligned,
                                         isCenterAligned = isVisualCenterAligned,
                                         onLineClicked = { onLineClicked(line) },
                                         onLinePressed = { onLinePressed(line) },
-                                        blurRadius = { blurRadiusState.value },
+                                        blurRadius = blurRadius,
                                         blendMode = stableBlendMode,
                                         activeScale = activeScale,
                                     ) {
@@ -642,17 +676,18 @@ fun KaraokeLyricsView(
                                         ((timeProvider() - start) / (end - start)).coerceIn(0f, 1f)
                                     }
                                 ) else null
-                                val currentSweep = if (sweepSpec != null) {
-                                    val now = timeProvider()
-                                    now >= line.start && now < line.end
-                                } else false
+                                // Derived, so a line recomposes when it starts and ends, not on every frame.
+                                val isSung by remember(line, timeProvider) {
+                                    derivedStateOf { timeProvider() in line.start until line.end }
+                                }
+                                val currentSweep = sweepSpec != null && isSung
                                 LyricsLineItem(
                                     isFocused = isCurrentFocusLine,
                                     isRightAligned = isVisualRightAligned,
                                     isCenterAligned = isVisualCenterAligned,
                                     onLineClicked = { onLineClicked(line) },
                                     onLinePressed = { onLinePressed(line) },
-                                    blurRadius = { blurRadiusState.value },
+                                    blurRadius = blurRadius,
                                     blendMode = stableBlendMode,
                                     activeScale = activeScale,
                                 ) {
@@ -683,6 +718,10 @@ fun KaraokeLyricsView(
 }
 
 private val TOP_START_GAP = 12.dp
+
+/** [radius] rounded to the half pixel, so an animated blur is redrawn a few times instead of on every frame. */
+internal fun steppedBlurRadius(radius: Float): Float = (radius * 2f).roundToInt() / 2f
+
 private const val LINE_STIFFNESS = 120f
 private const val LINE_STIFFNESS_STEP = 20f
 private const val LINE_STIFFNESS_MIN = 20f

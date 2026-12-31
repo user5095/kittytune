@@ -43,7 +43,7 @@ object CoverViewerState {
     var currentUrl by mutableStateOf<String?>(null)
 
     fun show(url: String?) {
-        if (!url.isNullOrBlank()) {
+        if (!url.isNullOrBlank() && !isMissingArtwork(url)) {
             currentUrl = url
             visible = true
         }
@@ -54,7 +54,13 @@ object CoverViewerState {
     }
 }
 
-fun Modifier.viewableCover(url: String?): Modifier = composed {
+/**
+ * The address the models give a track or playlist with no cover, drawn as the app's own "no cover" picture (see
+ * KittyTuneApp's image loader). It is not a picture of theirs: it does not open in the viewer, with its copy and save.
+ */
+fun isMissingArtwork(url: String?): Boolean = url != null && url.startsWith("https://picsum.photos")
+
+fun Modifier.viewableCover(url: String?): Modifier = if (url.isNullOrBlank() || isMissingArtwork(url)) this else composed {
     val haptics = rememberAppHaptics()
     clickable(
         interactionSource = MutableInteractionSource(),
@@ -161,10 +167,13 @@ fun CoverViewerOverlay() {
                         .padding(vertical = 64.dp, horizontal = 32.dp)
                 ) {
 
+                    // Shaped like the picture itself, once it is known: a cover stays square, a wide banner is shown whole
+                    // instead of cut to a square.
+                    var ratio by remember(url) { mutableStateOf(1f) }
                     Box(
                         modifier = Modifier
                             .weight(1f, fill = false)
-                            .aspectRatio(1f)
+                            .aspectRatio(ratio, matchHeightConstraintsFirst = ratio <= 1.4f)
                             .clip(RoundedCornerShape(16.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {})
@@ -173,6 +182,12 @@ fun CoverViewerOverlay() {
                             model = url,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
+                            onSuccess = { state ->
+                                val size = state.painter.intrinsicSize
+                                if (size.width > 0f && size.height > 0f) {
+                                    ratio = (size.width / size.height).coerceIn(0.3f, 6f)
+                                }
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }

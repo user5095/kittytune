@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import com.alananasss.kittytune.KittyTuneApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal object ConnectPlatform {
     fun trace(event: String) = NetLog.i("connect", event)
@@ -83,10 +85,24 @@ internal object ConnectPlatform {
             if (networkCallback == null) {
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     private var current = connectivity?.activeNetwork
+                    private var catchUpNetwork: Network? = null
                     override fun onAvailable(network: Network) {
                         if (network != current) { current = network; ConnectManager.networkChanged() }
                     }
+                    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                        // onAvailable can precede usable capabilities. Run only on a LAN transition,
+                        // not each bandwidth/capability update while still on the same connection.
+                        val isLan = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        if (network == current && isLan && catchUpNetwork != network) {
+                            catchUpNetwork = network
+                            SyncScheduler.requestCatchUp("network available")
+                        } else if (!isLan && catchUpNetwork == network) {
+                            catchUpNetwork = null
+                        }
+                    }
                     override fun onLost(network: Network) {
+                        if (catchUpNetwork == network) catchUpNetwork = null
                         if (network == current) { current = null; ConnectManager.networkChanged() }
                     }
                 }
@@ -97,5 +113,20 @@ internal object ConnectPlatform {
             networkCallback = null
             SyncScheduler.stop(); SyncService.stop()
         }
+    }
+
+    /**
+     * Initializes player repositories off the main thread and instantiates the shared renderer on
+     * the main thread when Connect receives a command before an activity opens it.
+     */
+    suspend fun ensureRenderer() {
+        try {
+            withContext(Dispatchers.IO) {
+                KittyTuneApp.instance.ensurePlayerDependencies()
+            }
+            withContext(Dispatchers.Main) {
+                KittyTuneApp.instance.playerViewModel
+            }
+        } catch (_: Throwable) {}
     }
 }

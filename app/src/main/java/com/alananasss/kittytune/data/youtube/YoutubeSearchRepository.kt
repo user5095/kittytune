@@ -71,7 +71,10 @@ object YoutubeSearchRepository {
     suspend fun search(query: String): YoutubeSearchResult = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext YoutubeSearchResult()
         coroutineScope {
-            fun find(filter: YouTube.SearchFilter) = async { YouTube.search(query, filter).getOrNull()?.items.orEmpty() }
+            var failure: Throwable? = null
+            fun find(filter: YouTube.SearchFilter) = async {
+                YouTube.search(query, filter).onFailure { failure = it }.getOrNull()?.items.orEmpty()
+            }
             val songs = find(YouTube.SearchFilter.FILTER_SONG)
             val videos = find(YouTube.SearchFilter.FILTER_VIDEO)
             val artists = find(YouTube.SearchFilter.FILTER_ARTIST)
@@ -86,7 +89,7 @@ object YoutubeSearchRepository {
                 albums = albums.await().filterIsInstance<AlbumItem>().map { it.asPlaylist() },
                 playlists = (featured.await() + community.await()).filterIsInstance<PlaylistItem>()
                     .distinctBy { it.id }.map { it.asPlaylist() }
-            )
+            ).also { found -> if (found == YoutubeSearchResult()) failure?.let { throw it } }
         }
     }
 
